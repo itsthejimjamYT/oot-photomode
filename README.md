@@ -2,6 +2,10 @@
 
 A photo mode for **Longshot**, the Ocarina of Time PC recompilation.
 
+[![Watch the showcase video](https://img.youtube.com/vi/-8OQJO_Gkyg/maxresdefault.jpg)](https://youtu.be/-8OQJO_Gkyg)
+
+**[Watch the showcase video on YouTube](https://youtu.be/-8OQJO_Gkyg)**
+
 - Free camera with real camera settings: focal length, aperture, shutter, ISO
 - True freeze, real lens blur, big tiled photos
 - Studio: add characters, poses, expressions, items, backdrops and effects

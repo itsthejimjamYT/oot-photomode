@@ -2,6 +2,8 @@
 
 First public release. A photo mode for **Longshot** (made for and tested with v3.2.0).
 
+**Showcase video:** https://youtu.be/-8OQJO_Gkyg
+
 ## What it does
 
 - **Camera:** free camera, focal length, aperture, shutter, ISO, exposure, white balance, autofocus and focus tracking
