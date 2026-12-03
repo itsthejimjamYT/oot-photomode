@@ -15,6 +15,26 @@ A photo mode for **Longshot**, the Ocarina of Time PC recompilation.
 
 Made for and tested with Longshot v3.2.0.
 
+## Photos taken with it
+
+<p>
+  <img src="release/screenshots/link-castle.jpg" width="100%" alt="Link cheering in a field in front of the castle">
+</p>
+<p>
+  <img src="release/screenshots/link-flowers.jpg" width="24%" alt="Link making a peace sign among flowers">
+  <img src="release/screenshots/link-tavern.jpg" width="24%" alt="Link raising a mug with Navi beside him">
+  <img src="release/screenshots/nabooru-backdrop.jpg" width="24%" alt="Nabooru posed against a black backdrop">
+  <img src="release/screenshots/bombchu-keeper.jpg" width="24%" alt="A shopkeeper at her counter">
+</p>
+<p>
+  <img src="release/screenshots/group.jpg" width="49%" alt="A group photo of spawned characters">
+  <img src="release/screenshots/death-mountain.jpg" width="49%" alt="Death Mountain at dusk">
+</p>
+<p>
+  <img src="release/screenshots/link-epona.jpg" width="49%" alt="Link with a horse nuzzling him">
+  <img src="release/screenshots/darunia.jpg" width="49%" alt="A close-up of Darunia lit in pink">
+</p>
+
 ## Download and install
 
 1. Get the zip from the [Releases](https://github.com/itsthejimjamYT/oot-photomode/releases) page and follow `README.txt` inside it.
