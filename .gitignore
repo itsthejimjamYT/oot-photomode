@@ -1,0 +1,4 @@
+build/
+dist/
+*.log
+build.local.ps1

@@ -1,0 +1,44 @@
+{
+    "version":  6,
+    "configurePresets":  [
+                             {
+                                 "name":  "base",
+                                 "hidden":  true,
+                                 "generator":  "Ninja",
+                                 "binaryDir":  "${sourceDir}/build/${presetName}",
+                                 "cacheVariables":  {
+                                                        "CMAKE_BUILD_TYPE":  "RelWithDebInfo"
+                                                    }
+                             },
+                             {
+                                 "name":  "logic",
+                                 "inherits":  "base",
+                                 "displayName":  "Logic + unit tests only (no vcpkg)",
+                                 "cacheVariables":  {
+                                                        "PM_BUILD_CORE":  "OFF"
+                                                    }
+                             },
+                             {
+                                 "name":  "core",
+                                 "inherits":  "base",
+                                 "displayName":  "pm_core.dll + launcher + tests",
+                                 "cacheVariables":  {
+                                                        "PM_BUILD_CORE":  "ON",
+                                                        "CMAKE_TOOLCHAIN_FILE":  "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+                                                        "VCPKG_TARGET_TRIPLET":  "x64-windows-static-md",
+                                                        "VCPKG_INSTALLED_DIR":  "${sourceDir}/build/vcpkg_installed"
+                                                    }
+                             },
+                             {
+                                 "name":  "core32",
+                                 "inherits":  "base",
+                                 "displayName":  "pm_core.dll + launcher, 32-bit (old games)",
+                                 "cacheVariables":  {
+                                                        "PM_BUILD_CORE":  "ON",
+                                                        "CMAKE_TOOLCHAIN_FILE":  "$env{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake",
+                                                        "VCPKG_TARGET_TRIPLET":  "x86-windows-static-md",
+                                                        "VCPKG_INSTALLED_DIR":  "${sourceDir}/build/vcpkg_installed32"
+                                                    }
+                             }
+                         ]
+}

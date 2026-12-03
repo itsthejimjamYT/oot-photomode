@@ -1,0 +1,38 @@
+; naga-style: Position is its own Output variable; a vertex and a fragment entry in one module; SPIR-V 1.0
+               OpCapability Shader
+          %1 = OpExtInstImport "GLSL.std.450"
+               OpMemoryModel Logical GLSL450
+               OpEntryPoint Vertex %main "vs_main" %in_pos %out_pos %out_uv
+               OpEntryPoint Fragment %fmain "fs_main" %frag_out
+               OpExecutionMode %fmain OriginUpperLeft
+               OpDecorate %in_pos Location 0
+               OpDecorate %out_pos BuiltIn Position
+               OpDecorate %out_uv Location 0
+               OpDecorate %frag_out Location 0
+       %void = OpTypeVoid
+      %float = OpTypeFloat 32
+    %v4float = OpTypeVector %float 4
+    %v2float = OpTypeVector %float 2
+  %ptr_in_v4 = OpTypePointer Input %v4float
+ %ptr_out_v4 = OpTypePointer Output %v4float
+ %ptr_out_v2 = OpTypePointer Output %v2float
+     %fnvoid = OpTypeFunction %void
+     %in_pos = OpVariable %ptr_in_v4 Input
+    %out_pos = OpVariable %ptr_out_v4 Output
+     %out_uv = OpVariable %ptr_out_v2 Output
+   %frag_out = OpVariable %ptr_out_v4 Output
+        %one = OpConstant %float 1
+      %white = OpConstantComposite %v4float %one %one %one %one
+       %main = OpFunction %void None %fnvoid
+      %entry = OpLabel
+          %p = OpLoad %v4float %in_pos
+               OpStore %out_pos %p
+         %xy = OpVectorShuffle %v2float %p %p 0 1
+               OpStore %out_uv %xy
+               OpReturn
+               OpFunctionEnd
+      %fmain = OpFunction %void None %fnvoid
+     %fentry = OpLabel
+               OpStore %frag_out %white
+               OpReturn
+               OpFunctionEnd

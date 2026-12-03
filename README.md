@@ -1,0 +1,57 @@
+# Legend Of Zelda OOT Remake Photomode
+
+A photo mode for **Longshot**, the Ocarina of Time PC recompilation.
+
+- Free camera with real camera settings: focal length, aperture, shutter, ISO
+- True freeze, real lens blur, big tiled photos
+- Studio: add characters, poses, expressions, items, backdrops and effects
+- Lights, weather, time of day
+- A photo editor with recipes, masks and LUTs
+- Save states, and camera moves for video
+
+Made for and tested with Longshot v3.2.0. Single-player and offline only.
+
+## Download and install
+
+Get the zip from the [Releases](../../releases) page and follow `README.txt` inside it.
+In short: unzip it anywhere outside the game's folder, start Longshot, double-click
+`Legend Of Zelda OOT Remake Photomode.exe`, restart the game once when it asks, then press F10 in game.
+
+Photomode does not change your saves or game files. It adds two small loader files next to the game's
+exe, and `Uninstall.cmd` removes them again.
+
+## Building from source
+
+You need Windows, Visual Studio 2022 (C++ desktop workload), CMake 3.25 or newer, Ninja and vcpkg.
+
+```powershell
+$env:VCPKG_ROOT = 'C:\path\to\vcpkg'
+.\build.ps1 core
+```
+
+The build lands in `dist\` and runs the logic tests at the end. `.\tools\make_release.ps1` then packs
+the release folder and zip into `build\release\`.
+
+Layout:
+
+| Folder | What it is |
+|---|---|
+| `core\` | `pm_core.dll`: the photo mode itself (overlay, camera, film shader, Studio) |
+| `core\src\HookshotAdapter.cpp` | everything specific to Hookshot / Longshot |
+| `loader\` | the `winmm.dll` proxy that brings `pm_core.dll` in at game start |
+| `launcher\` | the exe you double-click |
+| `tests\` | logic and shader tests |
+
+## Notes
+
+- This project contains no code or data from Ocarina of Time, Longshot or Hookshot. You need your own
+  copy of the game.
+- Poses recorded with *Advanced Settings > Build Pose Bank* are made from your own game on your own PC
+  and are not part of this repository.
+- Longshot and Hookshot are separate projects by other people; this photo mode is not affiliated with
+  them or with Nintendo.
+
+## License
+
+GPL-3.0, see [LICENSE.txt](LICENSE.txt). Third-party notices are in
+[release/THIRD_PARTY_NOTICES.txt](release/THIRD_PARTY_NOTICES.txt).
