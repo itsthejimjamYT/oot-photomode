@@ -10,7 +10,7 @@ Made for and tested with Longshot v3.2.0. Other versions may work; features that
 recognise the game's version switch themselves off. Hookshot is found too, but it is no
 longer tested.
 
-Single-player only. Photomode does not change your saves or game files. The only things
+Photomode does not change your saves or game files. The only things
 it adds to a game folder are two small files (winmm.dll and pm_loader.txt) next to the
 game's exe, and the uninstall below takes them out again.
 

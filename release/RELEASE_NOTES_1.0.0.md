@@ -1,6 +1,6 @@
 # Legend Of Zelda OOT Remake Photomode 1.0.0
 
-First public release. A photo mode for **Longshot** (made for and tested with v3.2.0), single-player and offline only.
+First public release. A photo mode for **Longshot** (made for and tested with v3.2.0).
 
 ## What it does
 
@@ -28,7 +28,7 @@ First public release. A photo mode for **Longshot** (made for and tested with v3
 
 - The first time, the blur needs a minute or two to get ready; a note at the top of the screen counts down.
 - *Advanced Settings > Build Pose Bank* (about 15 minutes, once) records the game's poses on your PC so they hold still and work on other characters.
-- Photomode does not change saves or game files, and takes no part in online play.
+- Photomode does not change saves or game files.
 - Hookshot is detected too, but it is no longer tested.
 
 ## License
