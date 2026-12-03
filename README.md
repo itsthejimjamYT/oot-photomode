@@ -9,13 +9,17 @@ A photo mode for **Longshot**, the Ocarina of Time PC recompilation.
 - A photo editor with recipes, masks and LUTs
 - Save states, and camera moves for video
 
-Made for and tested with Longshot v3.2.0. Single-player and offline only.
+Made for and tested with Longshot v3.2.0.
 
 ## Download and install
 
-Get the zip from the [Releases](../../releases) page and follow `README.txt` inside it.
-In short: unzip it anywhere outside the game's folder, start Longshot, double-click
-`Legend Of Zelda OOT Remake Photomode.exe`, restart the game once when it asks, then press F10 in game.
+1. Get the zip from the [Releases](https://github.com/itsthejimjamYT/oot-photomode/releases) page and follow `README.txt` inside it.
+2. Extract the files anywhere you want outside of the game's folder.
+3. Start Longshot, then double-click `Legend Of Zelda OOT Remake Photomode.exe`.
+4. This will install the mod. When prompted, restart the game.
+5. Once you are back in the game, double-click the exe again, then press F10 to open photomode.
+
+After that first install, each time you play: start Longshot, double-click the exe, press F10.
 
 Photomode does not change your saves or game files. It adds two small loader files next to the game's
 exe, and `Uninstall.cmd` removes them again.
