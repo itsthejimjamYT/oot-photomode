@@ -28,6 +28,7 @@ First public release. A photo mode for **Longshot** (made for and tested with v3
 
 - The first time, the blur needs a minute or two to get ready; a note at the top of the screen counts down.
 - *Advanced Settings > Build Pose Bank* (about 15 minutes, once) records the game's poses on your PC so they hold still and work on other characters.
+- Made for Longshot's stable releases (this one: v3.2.0), not nightly builds. On another Longshot version some features may switch themselves off (Studio, time of day, weather and lights first) until photomode is updated.
 - Photomode does not change saves or game files.
 - Hookshot is detected too, but it is no longer tested.
 

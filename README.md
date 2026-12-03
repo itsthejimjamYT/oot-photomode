@@ -24,6 +24,21 @@ After that first install, each time you play: start Longshot, double-click the e
 Photomode does not change your saves or game files. It adds two small loader files next to the game's
 exe, and `Uninstall.cmd` removes them again.
 
+## Longshot versions
+
+Photomode is made for Longshot's **stable releases**, and each photomode release is tested with one of
+them (this one: v3.2.0). Nightly builds are not supported.
+
+A Longshot update can move things photomode relies on, and a photomode update may come a little later
+than Longshot's. On a version it was not made for:
+
+- Photomode checks each part of the game before it touches it. A feature whose check fails switches
+  itself off instead of running: Studio characters and poses, time of day, game weather and lights are
+  the most likely to go missing.
+- The camera, freeze, blur and photos are the most likely to keep working.
+- Crashes or a photomode that does not open are possible. If that happens, run `Uninstall.cmd`, or stay
+  on the Longshot version listed for the release until photomode is updated.
+
 ## Building from source
 
 You need Windows, Visual Studio 2022 (C++ desktop workload), CMake 3.25 or newer, Ninja and vcpkg.
