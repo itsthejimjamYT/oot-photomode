@@ -1089,6 +1089,7 @@ namespace pm::hookshot
 			"f_831ea5d0", "f_80af1050", "f_831e9f30", "f_80af0f10", "f_803edf70", "f_82dec550",
 			"f_808b01e0", "f_80980340", "f_802dc440"
 		};
+		std::array<std::atomic<std::size_t>, std::size(kHostNames)> g_symbolStarts{};  // (filled by HostRva as names are asked for)
 		std::size_t HostRva(const char* a_name, std::size_t a_fallback)
 		{
 			static const auto table = [] {
@@ -1138,8 +1139,25 @@ namespace pm::hookshot
 				return rva;
 			}();
 			for (std::size_t k = 0; k < table.size(); ++k)
-				if (std::strcmp(a_name, kHostNames[k]) == 0) return table[k] ? table[k] : a_fallback;
+				if (std::strcmp(a_name, kHostNames[k]) == 0) {
+					if (table[k]) g_symbolStarts[k].store(table[k], std::memory_order_relaxed);
+					return table[k] ? table[k] : a_fallback;
+				}
 			return a_fallback;
+		}
+
+		// Whether a_rva lies in the first 16 bytes of a function found by its exact name in the exe's symbol table.
+		// Longshot's launcher builds longshot.exe on each player's own PC for that PC's CPU (its tools\nx2\build.py: -march=native,
+		// found 2026-12-04 after a player's report of a missing Studio tab), so the same function can start with other bytes on
+		// another CPU (frame size, register choice). The first-bytes checks below were taken from one PC's build: where the
+		// symbol names the function they only stand guard for the fallback addresses, not for a function found by name.
+		bool InFoundSymbol(std::size_t a_rva)
+		{
+			for (const auto& start : g_symbolStarts) {
+				const std::size_t s = start.load(std::memory_order_relaxed);
+				if (s && a_rva >= s && a_rva < s + 16) return true;
+			}
+			return false;
 		}
 
 		// The first place in [a_rva, a_rva + a_size) of the image's code where a_pattern matches (0x100 = any byte), or 0.
@@ -1171,10 +1189,20 @@ namespace pm::hookshot
 			const auto* address = image + rva;
 			MEMORY_BASIC_INFORMATION region{};
 			constexpr DWORD executable = PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-			return VirtualQuery(address, &region, sizeof region) && region.AllocationBase == image &&
+			if (!(VirtualQuery(address, &region, sizeof region) && region.AllocationBase == image &&
 				region.State == MEM_COMMIT && (region.Protect & executable) && !(region.Protect & PAGE_GUARD) &&
-				address + N <= static_cast<const std::uint8_t*>(region.BaseAddress) + region.RegionSize &&
-				std::memcmp(address, signature, N) == 0;
+				address + N <= static_cast<const std::uint8_t*>(region.BaseAddress) + region.RegionSize)) return false;
+			static const bool testDiffer = [] {  // test: PM_TEST_CODE_DIFFERS=1 acts as if every first-bytes check failed (another CPU's build)
+				wchar_t v[8]{};
+				return GetEnvironmentVariableW(L"PM_TEST_CODE_DIFFERS", v, 8) && v[0] == L'1';
+			}();
+			if (!testDiffer && std::memcmp(address, signature, N) == 0) return true;
+			static std::atomic<int> logged{ 0 };
+			const bool trusted = InFoundSymbol(rva);
+			if (logged.fetch_add(1) < 40)
+				log::Info("Longshot: code at rva 0x{:x} starts differently from the build photomode was made on: {}", rva,
+					trusted ? "found by its symbol name, used (this PC's own build of the game)" : "not used");
+			return trusted;
 		}
 
 		volatile LONG* DayActionSlot()
