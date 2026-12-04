@@ -402,6 +402,16 @@ namespace pm::vkdepth
 			const Fns*     f = FnsFor(src.dev);
 			if (!f || !EnsureCopy(src)) return;
 			const VkImageAspectFlags asp = Aspects(src.format);
+			// A depth+stencil image whose pass ends in a depth-only layout keeps its stencil in a separate layout this code does
+			// not know: a barrier over both aspects would be wrong (NVIDIA forgives it, AMD may not). Not copied (2026-12-04,
+			// AMD safety). Longshot's scene depth is D32_SFLOAT (no stencil) on every GPU, so this should never trigger there.
+			if ((asp & VK_IMAGE_ASPECT_STENCIL_BIT) &&
+				(s.layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL || s.layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_OPTIMAL ||
+					s.layout == VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL || s.layout == VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL)) {
+				static bool told = false;
+				if (!told) told = true, log::Info("vulkan depth: not copied: depth+stencil image in a depth-only layout ({})", static_cast<int>(s.layout));
+				return;
+			}
 			constexpr VkPipelineStageFlags kDepthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
 			ImgBarrier(*f, cmd, s.image, asp, s.mip, s.layer, s.layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
 				VK_ACCESS_TRANSFER_READ_BIT, kDepthStages, VK_PIPELINE_STAGE_TRANSFER_BIT);

@@ -1,8 +1,8 @@
 # Builds the release folder + zip from dist\ (run .\build.ps1 core first).
 # Only the files a player needs go in: never the developer's own ini, logs, crash dumps, pdb, the pose bank (game data),
 # the catalog csv (game names), saved states or the loader install list.
-#   .\tools\make_release.ps1 [-Version 1.0.1]
-param([string]$Version = "1.0.1")
+#   .\tools\make_release.ps1 [-Version 1.0.2]
+param([string]$Version = "1.0.2")
 $ErrorActionPreference = "Stop"
 $root = Split-Path $PSScriptRoot -Parent
 $dist = Join-Path $root "dist"

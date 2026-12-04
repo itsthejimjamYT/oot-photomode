@@ -39,6 +39,7 @@
 #include <thread>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <vector>
 
 #include <atomic>
@@ -418,6 +419,29 @@ namespace pm
 		}
 		namespace
 		{
+			// AMD safety (2026-12-04, a user on a ROG Ally (Radeon, 16 GB shared) reported the game closing when photomode hooks
+			// in). The film shader is very large; AMD's compiler recurses deeply on big shaders and each compile took ~3 GB on
+			// NVIDIA. Every film pipeline compile (warm-up and photomode's own) now runs one at a time, on a thread with a 64 MB
+			// stack instead of the default 1 MB. Not seen to fail on NVIDIA either way; this only removes a possible cause.
+			std::mutex g_filmCompileLock;
+			void       CompileOnBigStack(const std::function<void()>& a_work)
+			{
+				std::lock_guard lock(g_filmCompileLock);
+				HANDLE          h = CreateThread(
+                    nullptr, 64u << 20,
+                    [](LPVOID p) -> DWORD {
+                        (*static_cast<const std::function<void()>*>(p))();
+                        return 0;
+                    },
+                    const_cast<std::function<void()>*>(&a_work), STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr);
+				if (!h) {
+					a_work();
+					return;
+				}
+				WaitForSingleObject(h, INFINITE);
+				CloseHandle(h);
+			}
+
 			// Film shader warm-up (2026-11-28). The NVIDIA driver takes about 50 s to compile each film pipeline the first time
 			// after film.glsl changes (measured on the RTX 5070), and its shader cache is kept per program, so only the game
 			// itself can fill it. Photomode made its pipelines when it was opened, so the first open after an update froze the
@@ -487,10 +511,13 @@ namespace pm
 						return m;
 					};
 					VkShaderModule vs = module(spv::kFilmVertSpv, sizeof(spv::kFilmVertSpv)), fs = module(spv::kFilmFragSpv, sizeof(spv::kFilmFragSpv));
-					VkDescriptorSetLayoutBinding b[4]{};
-					for (uint32_t i = 0; i < 4; ++i) b[i] = { i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+					// 5 bindings, as film.glsl and InitFilm (binding 4 = halfTex, the half-resolution blur). This was 4 until
+					// 2026-12-04: a pipeline whose shader uses a binding its layout lacks is invalid Vulkan; NVIDIA ignored it, AMD's
+					// compiler may not.
+					VkDescriptorSetLayoutBinding b[5]{};
+					for (uint32_t i = 0; i < 5; ++i) b[i] = { i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
 					VkDescriptorSetLayoutCreateInfo dl{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-					dl.bindingCount = 4;
+					dl.bindingCount = 5;
 					dl.pBindings = b;
 					VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
 					cDSL(dev, &dl, nullptr, &setLayout);
@@ -572,9 +599,11 @@ namespace pm
 						gp.pDynamicState = &ds;
 						gp.layout = layout;
 						gp.renderPass = rp;
+						log::Info("vulkan: film shader warm-up: compiling {} (format {})", what, static_cast<int>(fmt));
 						const auto t0 = GetTickCount64();
 						VkPipeline p = VK_NULL_HANDLE;
-						const bool ok = cGP(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &p) == VK_SUCCESS;
+						bool       ok = false;
+						CompileOnBigStack([&] { ok = cGP(dev, VK_NULL_HANDLE, 1, &gp, nullptr, &p) == VK_SUCCESS; });
 						const double secs = (GetTickCount64() - t0) / 1000.0;
 						log::Info("vulkan: film shader warm-up: {} (format {}) {} in {:.1f} s", what, static_cast<int>(fmt), ok ? "compiled" : "FAILED", secs);
 						if (const int st = g_blurStage.load(); ok && secs > 5.0 && st < 4) {  // (a real compile, not the driver's cache)
@@ -859,7 +888,14 @@ namespace pm
 					const bool doRot = _filmOk && pipeOk && film.rotate != 0.0F;
 					if (!canCap && !doDraw && !doFilm && !doRot) return !cap.color;
 					auto& f = _frames[g_cur.image];
-					vkWaitForFences(_dev, 1, &f.fence, VK_TRUE, 2'000'000'000ULL);
+					// The last use of this frame's command buffer must be finished before it is reset. Until 2026-12-04 a timeout
+					// (2 s) was ignored and the buffer reset while the GPU could still be running it: undefined, and a likely
+					// device loss on a slow GPU (AMD integrated graphics). Now photomode skips its work for this present instead.
+					if (const VkResult w = vkWaitForFences(_dev, 1, &f.fence, VK_TRUE, 2'000'000'000ULL); w != VK_SUCCESS) {
+						static std::atomic<int> logged{ 0 };
+						if (logged.fetch_add(1) < 10) log::Info("vulkan: photomode's last frame on this image is not finished after 2 s (result {}): skipped this present", static_cast<int>(w));
+						return !cap.color;
+					}
 					vkResetFences(_dev, 1, &f.fence);
 					vkResetCommandBuffer(f.cmd, 0);
 					VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -2018,7 +2054,10 @@ VkDescriptorSet setFilm = VK_NULL_HANDLE, setRot = VK_NULL_HANDLE, setAcc = VK_N
 							}
 							cache = c;
 						}
-						if (vkCreateGraphicsPipelines(_dev, cache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+						log::Info("vulkan: compiling the {} film pipeline", acc ? "accumulation" : "screen");
+						CompileOnBigStack([&] {
+							if (vkCreateGraphicsPipelines(_dev, cache, 1, &gp, nullptr, &pipe) != VK_SUCCESS) pipe = VK_NULL_HANDLE;
+						});
 					}
 					if (vs) vkDestroyShaderModule(_dev, vs, nullptr);
 					if (fs) vkDestroyShaderModule(_dev, fs, nullptr);
