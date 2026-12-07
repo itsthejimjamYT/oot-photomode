@@ -14,6 +14,8 @@
 #include "HookshotAdapter.h"
 #include "UniversalCamera.h"
 #include "VkHook.h"
+#include <windows.h>
+#include <shellapi.h>
 
 #include <imgui.h>
 
@@ -195,7 +197,7 @@ namespace pm
 		}
 		// Real Exposure: On = aperture, shutter and ISO brighten and darken the picture like a real camera. Off = they only
 		// do their other jobs (aperture: blur; shutter: motion blur; ISO: grain) and Exposure (EV) alone sets brightness.
-		exposure.cells.push_back(toggle("real_exposure", "Realistic Exposure", &_exposureLinked, true));
+		exposure.cells.push_back(toggle("real_exposure", "Realistic Exposure", &_exposureLinked, false));
 		exposure.cells.push_back(toggle("freeze_on_open", "Freeze When Opened", &_freezeOnOpen, false));
 		exposure.cells.push_back(toggle("camera_collision", "Camera Collision", &_camCollision, true));
 		exposure.cells.push_back(list("camera_range", "Cam Range", { "5 m", "10 m", "15 m", "30 m", "No limit" }, &_rangeIndex, 4));
@@ -1420,12 +1422,12 @@ namespace pm
 			cameraP.cells.push_back(take("focus_mode"));
 			{
 				Cell ft;
-				ft.label = "Focus Track";
+				ft.label = "Focus Follows";
 				ft.options = [this] { return FocusTrackOptions(); };
 				ft.index = [this] { return FocusTrackIndex(); };
 				ft.select = [this](int i) { SelectFocusTrack(i); };
 				ft.reset = [this] { SelectFocusTrack(0); };
-				ft.hint = [] { return std::string("Locks focus to a 3D world spot, Link, or a Studio character as you move the camera."); };
+				ft.hint = [] { return std::string("Point: autofocus at the + mark. Link: stays on Link. Target: stays on what the + is on when you pick it (a monster, a character, the bomb in a replay; scenery: that spot)."); };
 				cameraP.cells.push_back(std::move(ft));
 			}
 			cameraP.cells.push_back(take("dof"));
@@ -1581,6 +1583,16 @@ namespace pm
 			if (_doubleWriteResult.load() == 1) return "Saving";
 			return _doubleExposure ? (_doubleFirst.Count() ? "Second shot" : "First shot") : "Off";
 		}, [this] { ToggleDoubleExposure(); }, [this] { if (_doubleExposure) ToggleDoubleExposure(); }));
+		// how the two shots are put together (the user 2026-12-06: wanted the artistic silhouette look; Screen with a white
+		// backdrop behind the subject in one shot gives it). Shown while Double Exposure is on.
+		{
+			auto blend = list("double_blend", "Exposure Blend", { "Even", "Screen", "Lighten", "Darken" }, &_doubleBlend, 0);
+			blend.hidden = [this] { return !_doubleExposure; };
+			shotP.cells.push_back(std::move(blend));
+			auto bal = list("double_second", "Second Shot", { "10%", "20%", "30%", "40%", "50%", "60%", "70%", "80%", "90%", "100%" }, &_doubleBalance, 4);
+			bal.hidden = [this] { return !_doubleExposure; };
+			shotP.cells.push_back(std::move(bal));
+		}
 		put(shotP, take("", "Save To"));
 		// ---- WP-B cells begin
 		// (Clean Shot is automatic now: its frames count stays a setting on the Troubleshooting page)
@@ -1826,7 +1838,7 @@ namespace pm
 			stTab.notice = [this] { return WorldLightsOn() ? std::string() : std::string("Save states need the game's camera (Hookshot / Longshot adapter)."); };
 		}
 
-		Tab motionTab{ "Motion" };
+		Tab motionTab{ "Replay" };
 		motionTab.notice = [] { return std::string(); };
 
 		Tab twTab{ "Time / Weather" };
@@ -1851,7 +1863,7 @@ namespace pm
 				const auto& assets = hookshot::SceneAssets();
 				const auto cat = static_cast<hookshot::SceneCategory>(std::clamp(_sceneAssetGroup, 0, 5));
 				for (int i = 0; i < static_cast<int>(assets.size()); ++i)
-					if (assets[i].category == cat && !assets[i].editOnly)
+					if (assets[i].category == cat && !assets[i].editOnly && !assets[i].replayOnly)
 						indices.push_back(i);
 				if (indices.empty() && !assets.empty()) indices.push_back(0);
 				return indices;
@@ -2577,7 +2589,7 @@ namespace pm
 		PanelGeom   p;
 		p.x0 = 0;
 		p.x1 = w;
-		p.y0 = h - PANEL_H * g;
+		p.y0 = h - PanelH() * g;
 		p.y1 = p.footY0 = h;
 		p.titleY1 = p.listY0 = p.y0 + TABBAR_H * g;
 		p.rowH = ROW_H * g;
@@ -2590,6 +2602,8 @@ namespace pm
 		if (!_panelOpen) return false;
 		const auto p = Panel(w, h);
 		if (HasSidePanel() && x >= _lwRect[0] && x < _lwRect[2] && y >= _lwRect[1] && y < _lwRect[3]) return true;
+		if (TimelineShown() && x >= _tlRect[0] && x < _tlRect[2] && y >= _tlRect[1] && y < _tlRect[3]) return true;
+		if (TimelineShown() && _tlPop && x >= _tlPopRect[0] && x < _tlPopRect[2] && y >= _tlPopRect[1] && y < _tlPopRect[3]) return true;
 		return x >= p.x0 && x < p.x1 && y >= p.y0 && y < p.y1;
 	}
 
@@ -2605,7 +2619,7 @@ namespace pm
 		std::vector<Cell*> out;
 		if (a_tab < 0 || a_tab >= static_cast<int>(_tabs.size())) return out;
 		auto&      t = const_cast<Tab&>(_tabs[static_cast<std::size_t>(a_tab)]);
-		if (t.name == "Lights" || t.name == "Editor" || t.name == "Studio" || t.name == "Motion") return out;
+		if (t.name == "Lights" || t.name == "Editor" || t.name == "Studio" || t.name == "Replay") return out;
 		std::vector<Cell*> bigs;
 		for (auto& c : t.cells) {
 			if (c.hidden && c.hidden()) continue;  // (Sensor, Focal Length without a real zoom)
@@ -2687,7 +2701,7 @@ namespace pm
 	int Photomode::CellAt(float x, float y, float w, float h)
 	{
 		const float g = Gui();
-		const float rowTop = h - PANEL_H * g + TABBAR_H * g;
+		const float rowTop = h - PanelH() * g + TABBAR_H * g;
 		const float left = PageCount() > 1 ? 28 * g : 0.0F;
 		const float right = PageCount() > 1 ? w - 28 * g : w;  // (beyond left/right are the page arrows)
 		if (y < rowTop || y > h || x < left || x >= right) return -1;
@@ -2836,7 +2850,7 @@ namespace pm
 		struct Group { const char* name; std::vector<Action> acts; };
 		static const std::vector<Group> groups{
 			{ "CAMERA", { Action::ToggleCamera, Action::TogglePanel, Action::CleanView, Action::TakePhoto, Action::FocusPick, Action::ZoomIn, Action::ZoomOut, Action::ToggleHud } },
-			{ "TIME & TOOLS", { Action::ToggleFreeze, Action::ToggleFreeCamera, Action::AddLight, Action::SnapLight, Action::PreviewBlur, Action::Help } },
+			{ "TIME & TOOLS", { Action::ToggleFreeze, Action::ToggleFreeCamera, Action::AddLight, Action::SnapLight, Action::PreviewBlur, Action::RecordGameplay, Action::Help } },
 		};
 		static const std::vector<std::pair<const char*, const char*>> mouse{
 			{ "Scroll", "Zoom / change hovered setting" },
@@ -2872,7 +2886,7 @@ namespace pm
 		const float bhU = headU + static_cast<float>(maxRows) * rowU + footU + padU * 2.0F;
 
 		const float availW = std::max(100.0F, w - 20.0F * g);
-		const float availH = std::max(100.0F, (_panelOpen ? h - PANEL_H * g - 16.0F * g : h - 20.0F * g));
+		const float availH = std::max(100.0F, (_panelOpen ? h - PanelH() * g - 16.0F * g : h - 20.0F * g));
 		const float sc = std::min({ 1.0F, availW / (bwU * g), availH / (bhU * g) });
 		const float s = g * sc;
 
@@ -3245,7 +3259,7 @@ namespace pm
 	bool Photomode::HasSidePanel() const
 	{
 		const auto& n = ActiveTabName();
-		return n == "Lights" || n == "Editor" || n == "Studio" || n == "Time / Weather" || n == "Motion";
+		return n == "Lights" || n == "Editor" || n == "Studio" || n == "Time / Weather";  // (Replay: everything is on its timeline strip, the user 2026-12-06)
 	}
 
 	// The Editor panel (2026-11-26, the user: "like Lightroom"): the full-frame edit, or with a mask layer picked (the chips / + under the
@@ -3892,6 +3906,10 @@ namespace pm
 				}
 				continue;  // Keys window is modal: don't click or scroll controls behind it
 			}
+			if (_panelOpen && e.type == MouseEv::LeftDown && mx >= _hideBtn[0] && mx < _hideBtn[2] && my >= _hideBtn[1] && my < _hideBtn[3]) {
+				RunAction(Action::CleanView);  // (everything keeps running; only photomode's drawing goes, the framing bars stay)
+				continue;
+			}
 			if (_panelOpen && e.type == MouseEv::LeftDown && mx >= _keysBtn[0] && mx < _keysBtn[2] && my >= _keysBtn[1] && my < _keysBtn[3]) {
 				_helpOpen = !_helpOpen;
 				if (!_helpOpen) { _rebindAction.reset(); _rebind.Cancel(); }
@@ -3914,6 +3932,7 @@ namespace pm
 					else if (e.type == MouseEv::RightDown) EndBlenderXform(false);
 					continue;
 				}
+				if (TimelineShown() && TimelineMouse(e, mx, my)) continue;
 				if (HasSidePanel() && LightWindowMouse(e, mx, my)) continue;
 				if (scene && ActiveTabName() == "Editor" && MaskMouse(e, mx, my)) continue;
 				if (e.type == MouseEv::Wheel) {
@@ -4154,7 +4173,11 @@ namespace pm
 			std::scoped_lock l(_mouseLock);
 			events.swap(_mouseEvents);
 		}
-		if (_cameraOn && !_seq.Active() && !TiledActive() && !(_camPathPlaying && _clean)) {
+		if (const bool dialog = FileDialogOpen(); dialog || _dialogWas) {  // a file picker is up: its clicks are not ours (or the game's)
+			if (dialog) events.clear();
+			if (dialog != _dialogWas) _dialogWas = dialog, UpdateInputBlock();
+		}
+		if (_cameraOn && !_seq.Active() && !TiledActive() && !(_camPathPlaying && _clean) && !FileDialogOpen()) {
 			UpdatePoseMode(_view.w, _view.h);  // the frame as shown (vertical frames: upright, centred)
 			{
 				float mx, my;
@@ -4188,8 +4211,8 @@ namespace pm
 				DrawSceneJoints(dl, Gui(), jcam);
 				dl->PopClipRect();
 			}
-		} else if (_cameraOn && _camPathPlaying) {
-			// Keep the chosen framing aspect ratio (letterbox / pillarbox black bars) during Motion playback
+		} else if (_cameraOn) {
+			// Keep the chosen framing aspect ratio (letterbox / pillarbox black bars) while photomode is hidden or a move plays
 			const float   g = Gui();
 			const Painter p{ dl, g, FONT * g * 1.25F, ImGui::GetFont() };
 			const auto    r = cam::CropRect(static_cast<int>(std::lround(_view.w)), static_cast<int>(std::lround(_view.h)), _cs.aspect);
@@ -4205,6 +4228,7 @@ namespace pm
 			DrawBlurLoading(dl, w, h, now);
 			if (_cameraOn && _helpOpen) DrawHelp(dl, w, h);
 		}
+		if (_cameraOn && _takeNaming.load(std::memory_order_relaxed)) DrawTakeName(dl, w, h, now);
 
 		// pointer while the panel / focus picker owns the mouse. Where Windows' own cursor is showing over the game (windowed
 		// games, emulators), the menu follows THAT cursor and draws none of its own: one pointer, never two in different places.
@@ -4234,7 +4258,7 @@ namespace pm
 			const bool  pointer = _panelOpen || _helpOpen || _focusPicking || _poseMode;
 			const HWND  fg = GetForegroundWindow();
 			const bool  ours = _cameraOn && _hwnd && fg && (fg == _hwnd || fg == GetAncestor(_hwnd, GA_ROOT) || IsChild(fg, _hwnd));
-			const bool  fly = !_camPathPlaying && !_helpOpen && ours && (ucam::Floating() || hookshot::Floating()) && (!pointer || (GetAsyncKeyState(VK_RBUTTON) & 0x8000));
+			const bool  fly = (!_camPathPlaying || _tlFlying) && !_helpOpen && ours && (ucam::Floating() || hookshot::Floating()) && (!pointer || (GetAsyncKeyState(VK_RBUTTON) & 0x8000));
 			RECT        rc{};
 			if (ours && (fly || pointer) && GetClientRect(_hwnd, &rc)) {
 				// flying: held at the middle. Menu or focus picker open: anywhere inside the game's picture, never on another
@@ -4410,6 +4434,9 @@ namespace pm
 		}
 	}
 
+	bool  Photomode::ReplayPanel() const { return _panelOpen && ActiveTabName() == "Replay"; }
+	float Photomode::PanelH() const { return ReplayPanel() ? TABBAR_H + 2.0F : PANEL_H; }
+
 	// The settings panel of the Realistic Digital Camera mod (PhotoPanelScreen): a strip along the bottom of the screen, no
 	// dimming, with a row of tabs and under it the controls of the active tab, side by side. Scroll nudges the control under
 	// the pointer, a click opens its list above it, middle-click resets it. Long tabs get the mod's page arrow on the right.
@@ -4417,7 +4444,7 @@ namespace pm
 	{
 		const float   g = Gui();
 		const Painter p{ dl, g, FONT * g * 1.25F, ImGui::GetFont() };
-		const float   top = h - PANEL_H * g, rowTop = top + TABBAR_H * g;
+		const float   top = h - PanelH() * g, rowTop = top + TABBAR_H * g;
 		float         mx, my;
 		{
 			std::scoped_lock l(_mouseLock);
@@ -4444,38 +4471,50 @@ namespace pm
 		// --- tab bar: this group's tabs, then MORE (or back to the camera)
 		const auto& tab = _tabs[static_cast<std::size_t>(std::clamp(_activeTab, 0, static_cast<int>(_tabs.size()) - 1))];
 		const float ty = top + 1 * g, barY1 = top + TABBAR_H * g;
+		// a narrow window: the whole bar (tabs and the buttons on the right) is shrunk so nothing runs into anything
+		const std::string keysName = std::format("KEYS  {}", FormatCombo(_cfg.s.hotkeys.Get(Action::Help)));
+		const std::string hideName = std::format("HIDE PHOTOMODE  {}", FormatCombo(_cfg.s.hotkeys.Get(Action::CleanView)));
+		float barK = 1.0F;
+		{
+			float need = 10 * g + p.Width("RESET ALL") + p.Width("RESET PAGE") + p.Width(keysName) + p.Width(hideName) + 3 * 14 * g + 10 * g + 24 * g;
+			for (const auto& t : _tabs)
+				if (t.more == tab.more) need += p.Width(Upper(t.name)) + 18 * g;
+			if (need > w) barK = std::max(0.5F, w / need);
+		}
+		const Painter bp{ dl, g, p.size * barK, p.font };
 		float       tx = 10 * g;
 		_tabX.assign(_tabs.size() * 4, -1.0F);
 		for (std::size_t i = 0; i < _tabs.size(); ++i) {
 			if (_tabs[i].more != tab.more) continue;
 			const std::string name = Upper(_tabs[i].name);
-			const float       tw = p.Width(name);
+			const float       tw = bp.Width(name);
 			float             r[4];
 			SetRect(r, tx - 4 * g, top, tx + tw + 4 * g, barY1);
 			const bool cur = static_cast<int>(i) == _activeTab;
-			p.Text(name, tx, ty, cur ? ACCENT : hot(r) ? VALUE_COLOR : TAB_DIM);
+			bp.Text(name, tx, ty, cur ? ACCENT : hot(r) ? VALUE_COLOR : TAB_DIM);
 			if (cur) p.Fill(tx, top + (TABBAR_H - 2) * g, tx + tw, top + (TABBAR_H - 1) * g, ACCENT);
 			std::copy(r, r + 4, &_tabX[i * 4]);
-			tx += tw + 18 * g;
+			tx += tw + 18 * g * barK;
 		}
 		SetRect(_moreX, 0, 0, 0, 0);
 		if (std::any_of(_tabs.begin(), _tabs.end(), [](const Tab& t) { return t.more; })) {  // (one tab bar now: no MORE group)
 			const std::string name = tab.more ? "< CAMERA" : "MORE >";
-			SetRect(_moreX, tx - 4 * g, top, tx + p.Width(name) + 4 * g, barY1);
-			p.Text(name, tx, ty, hot(_moreX) ? ACCENT : TAB_DIM);
+			SetRect(_moreX, tx - 4 * g, top, tx + bp.Width(name) + 4 * g, barY1);
+			bp.Text(name, tx, ty, hot(_moreX) ? ACCENT : TAB_DIM);
 		}
 		SetRect(_prevTab, 0, 0, 0, 0);
 		SetRect(_nextTab, 0, 0, 0, 0);
 		// right end of the bar: RESET ALL, RESET PAGE, KEYS (the list of every key)
 		auto button = [&](const std::string& s, float xr, float* r, bool lit) {
-			const float x = xr - p.Width(s);
+			const float x = xr - bp.Width(s);
 			SetRect(r, x - 4 * g, top, xr + 4 * g, barY1);
-			p.Text(s, x, ty, lit || hot(r) ? ACCENT : TAB_DIM);
+			bp.Text(s, x, ty, lit || hot(r) ? ACCENT : TAB_DIM);
 			return x;
 		};
 		float bx = button("RESET ALL", w - 10 * g, _resetAll, false);
-		bx = button("RESET PAGE", bx - 14 * g, _resetPage, false);
-		button(std::format("KEYS  {}", FormatCombo(_cfg.s.hotkeys.Get(Action::Help))), bx - 14 * g, _keysBtn, _helpOpen);
+		bx = button("RESET PAGE", bx - 14 * g * barK, _resetPage, false);
+		bx = button(keysName, bx - 14 * g * barK, _keysBtn, _helpOpen);
+		button(hideName, bx - 14 * g * barK, _hideBtn, false);
 
 		// --- the row of controls
 		auto        cells = PageCells();
@@ -4498,8 +4537,8 @@ namespace pm
 			if (_hovered >= 0 && _hovered < n && cells[static_cast<std::size_t>(_hovered)]->hint) hint = cells[static_cast<std::size_t>(_hovered)]->hint();
 			if (!hint.empty()) line = hint, col = OVERLAY_HINT;
 			else if (!note.empty() && n > 0) line = note, col = OVERLAY_HINT;
-			fit(line, w / 2, top - 14 * g, w - 12 * g, col, true);
-			if (n == 0 && !note.empty()) fit(note, w / 2, rowTop + 15 * g, w - 24 * g, LABEL_COLOR);
+			if (!ReplayPanel()) fit(line, w / 2, top - 14 * g, w - 12 * g, col, true);  // (on Replay the timeline sits there)
+			if (!ReplayPanel() && n == 0 && !note.empty()) fit(note, w / 2, rowTop + 15 * g, w - 24 * g, LABEL_COLOR);
 		}
 
 		for (int i = 0; i < n; ++i) {
@@ -4523,8 +4562,10 @@ namespace pm
 			fit(value, cx, rowTop + 19 * g, x1 - x0 - 8 * g, col, true);
 		}
 
-		// --- the shutter button: a circle in the dead centre of the panel, on every tab
-		{
+		// --- the shutter button: a circle in the dead centre of the panel, on every tab but Replay (the user 2026-12-06: hidden
+		// there, and the menu lowered, so the picture keeps more room above the timeline)
+		_shootBtn[2] = 0;
+		if (!ReplayPanel()) {
 			const float cx = w / 2, cy = (rowTop + h) / 2, r = 17 * g;
 			_shootBtn[0] = cx, _shootBtn[1] = cy, _shootBtn[2] = r;
 			const bool busy = _seq.Active() || _flow.Active() || TiledActive();
@@ -4558,7 +4599,685 @@ namespace pm
 
 		if (_openCell >= 0) DrawPopup(dl, w, h);
 		if (ActiveTabName() == "Editor") DrawMaskOutline(dl);
+		if (TimelineShown()) DrawTimeline(dl, w, h);
+		else _tlRect[0] = _tlRect[1] = _tlRect[2] = _tlRect[3] = 0, _tlDrag = 0;
 		if (HasSidePanel()) DrawLightWindow(dl, w, h);
+	}
+
+	// ---- The Replay timeline: a strip above the bottom menu (no side window). Kept simple like Minecraft's Flashback editor (the
+	// user 2026-12-06: "I don't want this to feel like a super complex chore"): one row of playback buttons, + TRACK, EXPORT VIDEO
+	// and a ... menu; under them the ruler and one row per track. Each row has an eye (on / off), a + (a key at the playhead from
+	// the camera as it is now) and a ... menu. Click a key to pick it, drag to move it, double-click to go there, right-click for
+	// its menu. Dragging the playhead leaves the camera where it is unless Ctrl is held. I / O set the range Play and Export use.
+	namespace
+	{
+		std::string TlTakeName(const std::filesystem::path& f)
+		{
+			const auto u = f.stem().u8string();
+			return std::string(u.begin(), u.end());
+		}
+		const char* const kTlEases[6]{ "Smooth", "Linear", "Hold (jump)", "Ease In", "Ease Out", "Slow Smooth" };
+		// the drop-downs: 1 gameplay, 3 key, 4 + track, 5 ..., 6 export, 7 empty spot on a row, 8 a row's ...
+		enum : int { kPopGameplay = 1, kPopKey = 3, kPopAddTrack = 4, kPopMore = 5, kPopExport = 6, kPopSpot = 7, kPopRow = 8 };
+	}
+
+	void Photomode::DrawTimeline(ImDrawList* dl, float w, float h)
+	{
+		const float g = Gui();
+		const Painter p{ dl, g, FONT * g * 1.1F, ImGui::GetFont() };
+		float mx, my;
+		{
+			std::scoped_lock l(_mouseLock);
+			mx = _helpOpen ? -1e6F : _mouseX;
+			my = _helpOpen ? -1e6F : _mouseY;
+		}
+		_tlCtl.clear();
+		_tlRowList.clear();
+		const auto now = GetTickCount64();
+		const auto st = hookshot::WorldReplayStatus();
+		const bool playing = _tlPlaying;
+		const int  nCams = static_cast<int>(_tl.cams.size());
+
+		// the rows: gameplay, the cameras, then Zoom / Focus once added. A group of 2+ tracks gets a header row (-10 cameras, -11 zoom,
+		// -12 focus) that folds it; when the rows don't fit, the wheel over them scrolls (the gameplay row stays)
+		const int nZoom = static_cast<int>(_tl.zooms.size()), nFocus = static_cast<int>(_tl.focuses.size());
+		std::vector<int> all;
+		const auto group = [&](int gi, int n, int base) {
+			if (n >= 2) all.push_back(-10 - gi);
+			if (n < 2 || !_tlFold[static_cast<std::size_t>(gi)])
+				for (int i = 0; i < n; ++i) all.push_back(base + i);
+		};
+		group(0, nCams, 0);
+		group(1, nZoom, kTlZoom);
+		group(2, nFocus, kTlFocus);
+		const float panelTop = h - PanelH() * g;
+		const float rowH = 17 * g, btnH = 20 * g, rulerH = 13 * g;
+		// (at most about 45% of the screen for the strip: ESTIMATE, a look choice)
+		const int maxRows = std::max(3, static_cast<int>((h * 0.45F - btnH - rulerH - 11 * g) / rowH) - 1);
+		const int shown = std::min(static_cast<int>(all.size()), maxRows);
+		_tlScroll = std::clamp(_tlScroll, 0, static_cast<int>(all.size()) - shown);
+		std::vector<int> rows{ -2 };
+		rows.insert(rows.end(), all.begin() + _tlScroll, all.begin() + _tlScroll + shown);
+		const float height = btnH + 6 * g + rulerH + rowH * static_cast<float>(rows.size()) + 5 * g;
+		const float x0 = 8 * g, x1 = w - 8 * g;
+		const float y1 = panelTop - 6 * g, y0 = y1 - height;
+		SetRect(_tlRect, x0, y0, x1, y1);
+		p.Fill(x0, y0, x1, y1, BG);
+		p.Fill(x0, y0, x1, y0 + g, BORDER);
+
+		const double len = TlLength();
+		const float  labelW = 128 * g;
+		_tlTrackX0 = x0 + labelW, _tlTrackX1 = x1 - 10 * g;
+		const auto X = [&](double t) { return _tlTrackX0 + static_cast<float>(std::clamp(t / len, 0.0, 1.0)) * (_tlTrackX1 - _tlTrackX0); };
+
+		// --- the button row
+		float bx = x0 + 6 * g;
+		const float by0 = y0 + 4 * g, by1 = by0 + btnH - 3 * g;
+		const auto button = [&](const std::string& s, bool enabled, std::function<void(int)> fn, bool lit = false, std::uint32_t litCol = ACCENT) {
+			const float bw = p.Width(s) + 12 * g;
+			const std::array<float, 4> r{ bx, by0, bx + bw, by1 };
+			const bool hov = enabled && mx >= r[0] && mx < r[2] && my >= r[1] && my < r[3];
+			p.Fill(r[0], r[1], r[2], r[3], hov ? HOVER_FILL : lit ? SELECT_FILL : 0x14FFFFFF);
+			p.Centered(s, (r[0] + r[2]) / 2, r[1] + 3 * g, !enabled ? HINT_COLOR : lit ? litCol : hov ? ACCENT : VALUE_COLOR);
+			if (enabled) _tlCtl.push_back({ r, std::move(fn) });
+			bx += bw + 3 * g;
+			return r;
+		};
+		const auto left = [](std::function<void()> f) { return [f = std::move(f)](int b) { if (b == 0) f(); }; };
+		const auto popButton = [&](const std::string& s, int pop, bool enabled = true, bool lit = false) {
+			const auto r = button(s, enabled, left([this, pop] { _tlPop = _tlPop == pop ? 0 : pop; }), lit || _tlPop == pop);
+			if (_tlPop == pop) _tlPopAt = { r[0], r[1] };
+		};
+		const auto allKeyTimes = [this] {
+			std::vector<std::pair<int, int>> ks;  // (track, key)
+			for (int ci = 0; ci < static_cast<int>(_tl.cams.size()); ++ci)
+				for (int k = 0; k < static_cast<int>(_tl.cams[static_cast<std::size_t>(ci)].keys.size()); ++k) ks.emplace_back(ci, k);
+			for (int li = 0; li < static_cast<int>(_tl.zooms.size()); ++li)
+				for (int k = 0; k < static_cast<int>(_tl.zooms[static_cast<std::size_t>(li)].keys.size()); ++k) ks.emplace_back(kTlZoom + li, k);
+			for (int li = 0; li < static_cast<int>(_tl.focuses.size()); ++li)
+				for (int k = 0; k < static_cast<int>(_tl.focuses[static_cast<std::size_t>(li)].keys.size()); ++k) ks.emplace_back(kTlFocus + li, k);
+			return ks;
+		};
+		const auto keyTime = [this](int track, int k) {
+			if (auto* vk = TlValueTrack(track)) return (*vk)[static_cast<std::size_t>(k)].t;
+			return _tl.cams[static_cast<std::size_t>(track)].keys[static_cast<std::size_t>(k)].t;
+		};
+		const auto jumpKey = [this, allKeyTimes, keyTime](int dir) {
+			int bt = -1, bk = -1;
+			double best = dir < 0 ? -1.0 : 1e18;
+			for (const auto& [tr, k] : allKeyTimes()) {
+				const double t = keyTime(tr, k);
+				if (dir < 0 ? (t < _tlHead - 0.01 && t > best) : (t > _tlHead + 0.01 && t < best)) best = t, bt = tr, bk = k;
+			}
+			if (bt != -1) TlGoToKey(bt, bk);
+			else if (dir < 0) TlApplyAt(0);
+		};
+		button("|<", !playing, left([this] { TlApplyAt(TlRangeStart()); }));
+		button("<<", !playing, left([jumpKey] { jumpKey(-1); }));
+		button(playing ? "PAUSE" : "PLAY", true, left([this] { if (_tlPlaying) TlStop(false); else TlPlay(); }), playing);
+		button(">>", !playing, left([jumpKey] { jumpKey(1); }));
+		if (_tlUseTake)
+			button(std::format("{:g}x", kReplaySpeeds[static_cast<std::size_t>(std::clamp(_replaySpeedSel, 0, 3))]), true, [this](int b) {
+				const int n = static_cast<int>(kReplaySpeeds.size());
+				if (b == 0 || b == 3) _replaySpeedSel = (_replaySpeedSel + 1) % n;
+				else if (b == 1 || b == 4) _replaySpeedSel = (_replaySpeedSel + n - 1) % n;
+				else if (b == 2) _replaySpeedSel = 2;
+				hookshot::WorldReplaySpeed(kReplaySpeeds[static_cast<std::size_t>(_replaySpeedSel)]);
+			});
+		{
+			const int live = TlLiveCam(_tlHead);
+			const std::string s = std::format("{:.1f} s{}", _tlHead, live >= 0 ? std::format("   CAMERA {}", live + 1) : std::string());
+			p.Text(s, bx + 4 * g, by0 + 3 * g, VALUE_COLOR);
+			bx += p.Width(s) + 16 * g;
+		}
+		popButton("+ TRACK", kPopAddTrack, !playing);
+		popButton("EXPORT VIDEO", kPopExport, !playing);
+		popButton("...", kPopMore, !playing);
+		{
+			const std::string hint = _tlDrag == 1 && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) ? "hold Ctrl to see the keyed camera, Shift snaps to keys"
+				: "right mouse: fly   Space: play   I / O: range   Ctrl+Z: undo";
+			const Painter tiny{ dl, g, FONT * g * 0.9F, p.font };
+			const float hw = tiny.Width(hint);
+			if (x1 - 8 * g - hw > bx + 8 * g) tiny.Text(hint, x1 - 8 * g - hw, by0 + 4 * g, _tlDrag == 1 ? ACCENT : HINT_COLOR);
+		}
+
+		// --- ruler (with the In / Out range)
+		_tlRulerY0 = y0 + 4 * g + btnH + 2 * g;
+		const float ry1 = _tlRulerY0 + rulerH;
+		p.Fill(_tlTrackX0, _tlRulerY0, _tlTrackX1, ry1, 0x10FFFFFF);
+		{
+			double step = 0.5;
+			for (const double s : { 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0 }) {
+				step = s;
+				if ((_tlTrackX1 - _tlTrackX0) * static_cast<float>(s / len) >= 44 * g) break;
+			}
+			const Painter tiny{ dl, g, FONT * g * 0.9F, p.font };
+			for (double t = 0; t <= len + 1e-6; t += step) {
+				const float x = X(t);
+				p.VLine(x, ry1 - 4 * g, ry1, LABEL_COLOR);
+				tiny.Text(std::format("{:g}s", t), x + 2 * g, _tlRulerY0 + 1 * g, LABEL_COLOR);
+			}
+		}
+		_tlRowsY0 = ry1;
+		_tlRowH = rowH;
+		const float rowsY1 = _tlRowsY0 + rowH * static_cast<float>(rows.size());
+		_tlRowsYEnd = rowsY1;
+		if (static_cast<int>(all.size()) > shown) {  // the scrollbar (track rows only)
+			const float sy0 = _tlRowsY0 + rowH, sy1 = rowsY1, sh = sy1 - sy0;
+			const float t0 = static_cast<float>(_tlScroll) / static_cast<float>(all.size()), t1 = static_cast<float>(_tlScroll + shown) / static_cast<float>(all.size());
+			p.Fill(x1 - 4 * g, sy0, x1 - 1 * g, sy1, 0x20FFFFFF);
+			p.Fill(x1 - 4 * g, sy0 + sh * t0, x1 - 1 * g, sy0 + sh * t1, 0xA0FFFFFF);
+		}
+
+		// --- the rows
+		const Painter lab{ dl, g, FONT * g * 0.95F, p.font };
+		const auto diamond = [&](float x, float cy, int ease, bool sel) {
+			const float r = 4.5F * g;
+			const auto  col = Col(sel ? ACCENT : VALUE_COLOR);
+			if (ease == 2) dl->AddRectFilled({ x - r * 0.8F, cy - r * 0.8F }, { x + r * 0.8F, cy + r * 0.8F }, col);
+			else dl->AddQuadFilled({ x, cy - r }, { x + r, cy }, { x, cy + r }, { x - r, cy }, col);
+			if (ease == 1) dl->AddCircleFilled({ x, cy }, 1.4F * g, Col(BAR_COLOR));
+		};
+		// small icon buttons at the right end of a row's name: ... , + , eye (right to left)
+		const auto icons = [&](int track, float ry, bool* eye, bool add) {
+			float ix = _tlTrackX0 - 4 * g;
+			const auto icon = [&](const std::string& s, std::function<void(int)> fn, bool dim) {
+				const float iw = std::max(p.Width(s), 9 * g) + 6 * g;
+				const std::array<float, 4> r{ ix - iw, ry + 1 * g, ix, ry + rowH - 1 * g };
+				const bool hov = !playing && mx >= r[0] && mx < r[2] && my >= r[1] && my < r[3];
+				if (hov) p.Fill(r[0], r[1], r[2], r[3], HOVER_FILL);
+				lab.Centered(s, (r[0] + r[2]) / 2, ry + 2 * g, hov ? ACCENT : dim ? HINT_COLOR : VALUE_COLOR);
+				if (!playing) _tlCtl.push_back({ r, std::move(fn) });
+				ix -= iw + 1 * g;
+				return r;
+			};
+			const auto mr = icon("...", [this, track](int b) {
+				if (b != 0 && b != 1) return;
+				_tlPop = kPopRow, _tlPopTrack = track;
+			}, false);
+			if (_tlPop == kPopRow && _tlPopTrack == track) _tlPopAt = { mr[0], mr[1] };
+			if (add) icon("+", left([this, track] { _tlTrack = track; if (track < kTlZoom) _tlCam = track; TlAddKey(); }), false);
+			if (eye) {
+				const auto r = icon("  ", left([this, track] {
+					auto* lane = TlLane(track);
+					bool* on = lane ? &lane->on : track >= 0 && track < static_cast<int>(_tl.cams.size()) ? &_tl.cams[static_cast<std::size_t>(track)].on : nullptr;
+					if (!on) return;
+					TlSnap();
+					*on = !*on;
+					Notify(*on ? "Track on" : "Track off: left out when playing");
+				}), !*eye);
+				const ImVec2 c{ (r[0] + r[2]) / 2, (r[1] + r[3]) / 2 };
+				dl->AddCircle(c, 4.0F * g, Col(*eye ? VALUE_COLOR : HINT_COLOR), 0, 1.2F * g);
+				if (*eye) dl->AddCircleFilled(c, 1.8F * g, Col(VALUE_COLOR));
+				else dl->AddLine({ c.x - 5 * g, c.y + 4 * g }, { c.x + 5 * g, c.y - 4 * g }, Col(HINT_COLOR), 1.2F * g);
+			}
+		};
+		for (std::size_t ri = 0; ri < rows.size(); ++ri) {
+			const int   track = rows[ri];
+			const float ry = _tlRowsY0 + rowH * static_cast<float>(ri);
+			const float cy = ry + rowH * 0.5F;
+			_tlRowList.emplace_back(track, ry);
+			const bool sel = track == _tlTrack;
+			if (sel) p.Fill(x0, ry, x1, ry + rowH, SELECT_FILL);
+			p.Fill(x0, ry, x1, ry + g, DIVIDER);
+			if (track <= -10) {  // a group's header: click folds / opens it; folded, it shows every key of the group
+				const int gi = -10 - track;
+				const bool folded = _tlFold[static_cast<std::size_t>(gi)];
+				const int n = gi == 0 ? nCams : gi == 1 ? nZoom : nFocus;
+				const std::array<float, 4> r{ x0, ry, _tlTrackX0 - 2 * g, ry + rowH };
+				const bool hov = !playing && mx >= r[0] && mx < r[2] && my >= r[1] && my < r[3];
+				p.Fill(x0, ry, x1, ry + rowH, 0x12FFFFFF);
+				lab.Text(std::format("{} {} ({})", folded ? ">" : "v", gi == 0 ? "CAMERAS" : gi == 1 ? "ZOOM" : "FOCUS", n), x0 + 6 * g, ry + 3 * g, hov ? ACCENT : LABEL_COLOR);
+				if (!playing) _tlCtl.push_back({ r, left([this, gi] { _tlFold[static_cast<std::size_t>(gi)] = !_tlFold[static_cast<std::size_t>(gi)]; }) });
+				if (folded) {
+					for (const auto& [tr, k] : allKeyTimes())
+						if ((gi == 0 && tr >= 0 && tr < kTlZoom) || (gi == 1 && TlIsZoom(tr)) || (gi == 2 && TlIsFocus(tr))) {
+							const float x = X(keyTime(tr, k)), r2 = 3.0F * g;
+							dl->AddQuadFilled({ x, cy - r2 }, { x + r2, cy }, { x, cy + r2 }, { x - r2, cy }, Col(LABEL_COLOR));
+						}
+				}
+				continue;
+			}
+			if (track == -2) {  // gameplay
+				const bool rec = st.state == 1;
+				lab.Text(rec ? "GAMEPLAY (REC)" : "GAMEPLAY", x0 + 6 * g, ry + 3 * g, rec ? ERROR_COLOR : LABEL_COLOR);
+				icons(-2, ry, nullptr, false);
+				if (rec) lab.Text(std::format("recording gameplay: {:.1f} s   (F11 or ... to stop)", st.time), X(0) + 4 * g, ry + 3 * g, ERROR_COLOR);
+				else if (_tlUseTake && st.loaded && st.duration > 0 && _replaySel >= 0 && static_cast<std::size_t>(_replaySel) < _replayTakes.size()) {
+					p.Fill(X(0), ry + 3 * g, X(st.duration), ry + rowH - 3 * g, 0x6038A060);
+					lab.Text(TlTakeName(_replayTakes[static_cast<std::size_t>(_replaySel)]), X(0) + 4 * g, ry + 3 * g, VALUE_COLOR);
+				} else {
+					lab.Text(_tlUseTake ? "take (plays with the timeline)" : "live world   (... to pick a recorded take, or F11 to record one)", X(0) + 4 * g, ry + 3 * g, HINT_COLOR);
+				}
+				continue;
+			}
+			if (track < kTlZoom) {  // a camera: tinted where it is the one shown (a key on another camera = a cut)
+				auto& cam = _tl.cams[static_cast<std::size_t>(track)];
+				lab.Text(std::format("CAMERA {}", track + 1), x0 + 6 * g, ry + 3 * g, sel ? ACCENT : cam.on ? LABEL_COLOR : HINT_COLOR);
+				icons(track, ry, &cam.on, true);
+				const int steps = std::max(64, static_cast<int>((_tlTrackX1 - _tlTrackX0) / (2 * g)));
+				int runCam = -2;
+				float runX = 0;
+				for (int s = 0; s <= steps; ++s) {
+					const double t = len * s / steps;
+					const int    c = s < steps ? TlLiveCam(t) : -3;
+					if (c != runCam) {
+						if (runCam == track) p.Fill(runX, ry + 4 * g, X(t), ry + rowH - 4 * g, 0x30FFE24D);
+						runCam = c, runX = X(t);
+					}
+				}
+				const auto& keys = cam.keys;
+				if (keys.empty()) lab.Text(track == 0 ? "click + to keep the camera as it is now, at the playhead" : "(no keys)", X(0) + 4 * g, ry + 3 * g, HINT_COLOR);
+				for (int k = 0; k + 1 < static_cast<int>(keys.size()); ++k)
+					p.Fill(X(keys[static_cast<std::size_t>(k)].t), cy - 0.5F * g, X(keys[static_cast<std::size_t>(k + 1)].t), cy + 0.5F * g,
+						keys[static_cast<std::size_t>(k)].ease == 2 ? DIVIDER : LABEL_COLOR);
+				for (int k = 0; k < static_cast<int>(keys.size()); ++k) diamond(X(keys[static_cast<std::size_t>(k)].t), cy, keys[static_cast<std::size_t>(k)].ease, sel && k == _tlKey);
+				continue;
+			}
+			// Zoom / Focus
+			const bool zoom = TlIsZoom(track);
+			auto* laneP = TlLane(track);
+			if (!laneP) continue;
+			const auto& keys = laneP->keys;
+			bool& on = laneP->on;
+			const int  li = track - (zoom ? kTlZoom : kTlFocus);
+			const bool several = (zoom ? _tl.zooms.size() : _tl.focuses.size()) > 1;
+			std::string name = std::string(zoom ? "ZOOM" : "FOCUS") + (several ? std::format(" {}", li + 1) : std::string());
+			if (!zoom && keys.empty() && !several) name = "FOCUS: " + FocusModeLabel(_focusTrackMode, _focusTargetValid ? &_focusTarget : nullptr);
+			lab.Text(name, x0 + 6 * g, ry + 3 * g, sel ? ACCENT : on ? LABEL_COLOR : HINT_COLOR);
+			icons(track, ry, &on, true);
+			if (keys.empty())
+				lab.Text(zoom ? "(no keys: the zoom stays as you set it)" : "(no keys: ... picks Point, Link or Target; + keys it so it can change)",
+					X(0) + 4 * g, ry + 3 * g, HINT_COLOR);
+			for (int k = 0; k + 1 < static_cast<int>(keys.size()); ++k)
+				p.Fill(X(keys[static_cast<std::size_t>(k)].t), cy - 0.5F * g, X(keys[static_cast<std::size_t>(k + 1)].t), cy + 0.5F * g,
+					keys[static_cast<std::size_t>(k)].ease == 2 ? DIVIDER : LABEL_COLOR);
+			for (int k = 0; k < static_cast<int>(keys.size()); ++k) {
+				const auto& key = keys[static_cast<std::size_t>(k)];
+				diamond(X(key.t), cy, key.ease, sel && k == _tlKey);
+				lab.Text(zoom ? std::format("{:.0f}mm", key.v) : key.mode < 0 ? std::format("{:.1f}m", key.v) : key.mode == 0 ? std::string("+") : key.mode == 2 ? std::string("Link") : key.target.name,
+					X(key.t) + 6 * g, ry + 3 * g, LABEL_COLOR);
+			}
+		}
+		// the In / Out range: what lies outside it is shaded
+		{
+			const double a = TlRangeStart(), b = _tl.outT > a + 0.05 ? _tl.outT : -1;
+			if (_tl.inT > 0) p.Fill(_tlTrackX0, _tlRulerY0, X(a), rowsY1, 0x70000000);
+			if (b > 0) p.Fill(X(b), _tlRulerY0, _tlTrackX1, rowsY1, 0x70000000);
+			const auto bracket = [&](double t, bool out) {
+				const float x = X(t);
+				p.Fill(x - 0.5F * g, _tlRulerY0, x + 0.5F * g, rowsY1, 0xFF66CCFF);
+				p.Fill(out ? x - 5 * g : x, _tlRulerY0, out ? x : x + 5 * g, _tlRulerY0 + 1.5F * g, 0xFF66CCFF);
+				p.Text(out ? "OUT" : "IN", out ? x - 5 * g - p.Width("OUT") : x + 2 * g, _tlRulerY0 + 1 * g, 0xFF66CCFF);
+			};
+			if (_tl.inT >= 0) bracket(_tl.inT, false);
+			if (b > 0) bracket(b, true);
+		}
+		// playhead
+		{
+			const float x = X(_tlHead);
+			p.Fill(x - 0.5F * g, _tlRulerY0, x + 0.5F * g, y1, ERROR_COLOR);
+			dl->AddTriangleFilled({ x - 4 * g, _tlRulerY0 }, { x + 4 * g, _tlRulerY0 }, { x, _tlRulerY0 + 5 * g }, Col(ERROR_COLOR));
+		}
+
+		// --- the open drop-down (above its button; its rows come last so they are on top)
+		if (_tlPop) {
+			struct Opt
+			{
+				std::string           label;
+				bool                  cur = false;
+				std::function<void()> pick;
+				std::function<void()> del;
+				bool                  asking = false;
+				bool                  header = false;
+				bool                  keepOpen = false;
+			};
+			std::vector<Opt> opts;
+			const auto head = [&](std::string s) { opts.push_back({ std::move(s), false, {}, {}, false, true }); };
+			const auto item = [&](std::string s, std::function<void()> f, bool cur = false, bool keep = false) { opts.push_back({ std::move(s), cur, std::move(f), {}, false, false, keep }); };
+			const auto rowName = [this](int tr) {
+				if (TlIsZoom(tr)) return _tl.zooms.size() > 1 ? std::format("Zoom {}", tr - kTlZoom + 1) : std::string("Zoom");
+				if (TlIsFocus(tr)) return _tl.focuses.size() > 1 ? std::format("Focus {}", tr - kTlFocus + 1) : std::string("Focus");
+				return std::format("Camera {}", tr + 1);
+			};
+			if (_tlPop == kPopGameplay) {
+				head("Gameplay under the cameras:");
+				item("Live world (no take)", [this] { if (hookshot::WorldReplayStatus().state == 2) StopReplay(false); _tlUseTake = false; }, !_tlUseTake);
+				for (int i = 0; i < static_cast<int>(_replayTakes.size()); ++i) {
+					opts.push_back({ "Take: " + TlTakeName(_replayTakes[static_cast<std::size_t>(i)]), _tlUseTake && i == _replaySel,
+						[this, i] { if (hookshot::WorldReplayStatus().state == 2) StopReplay(false); _tlUseTake = true, _replaySel = i; TlApplyAt(_tlHead, false); },
+						[this, i] {
+							if (_tlTakeDel == i && GetTickCount64() <= _tlTakeDelAsk + 3000) _tlTakeDel = -1, TlDeleteTake(i);
+							else _tlTakeDel = i, _tlTakeDelAsk = GetTickCount64();
+						},
+						_tlTakeDel == i && now <= _tlTakeDelAsk + 3000 });
+				}
+				const std::string hk = FormatCombo(_cfg.s.hotkeys.Get(Action::RecordGameplay));
+				item(st.state == 1 ? std::format("Stop recording gameplay ({})", hk) : std::format("Record new gameplay ({})", hk), [this] { ToggleGameplayRecording(); });
+			} else if (_tlPop == kPopKey) {
+				const int tr = _tlPopTrack, k = _tlPopKey;
+				int* ease = nullptr;
+				double kt = 0;
+				if (auto* vk = TlValueTrack(tr)) { if (k >= 0 && k < static_cast<int>(vk->size())) ease = &(*vk)[static_cast<std::size_t>(k)].ease, kt = (*vk)[static_cast<std::size_t>(k)].t; }
+				else if (tr >= 0 && tr < nCams && k >= 0 && k < static_cast<int>(_tl.cams[static_cast<std::size_t>(tr)].keys.size()))
+					ease = &_tl.cams[static_cast<std::size_t>(tr)].keys[static_cast<std::size_t>(k)].ease, kt = _tl.cams[static_cast<std::size_t>(tr)].keys[static_cast<std::size_t>(k)].t;
+				if (!ease) _tlPop = 0;
+				else {
+					head(std::format("{} key at {:.1f} s: move to the next key", rowName(tr), kt));
+					for (int i = 0; i < 6; ++i) item(kTlEases[i], [this, tr, k, i] {
+						TlSnap();
+						_tlTrack = tr, _tlKey = k;
+						if (int* e = TlSelEase()) *e = i;
+					}, *ease == i);
+					item("Go to this key", [this, tr, k] { TlGoToKey(tr, k); });
+					if (TlIsFocus(tr)) {
+						head("This key's focus:");
+						const auto setMode = [this, tr, kt](int which) {
+							SelectFocusTrack(which);  // (Target: picks what the + is on now)
+							const double headWas = _tlHead;
+							_tlHead = kt, _tlTrack = tr;
+							TlAddKey();
+							_tlHead = headWas;
+						};
+						item("Point: the + mark (where it is now)", [setMode] { setMode(0); });
+						item("Link", [setMode] { setMode(1); });
+						item("Target: what the + is on now", [setMode] { setMode(2); });
+					}
+					item(TlIsZoom(tr) ? "Set to the zoom as it is now" : TlIsFocus(tr) ? "Set to the focus as it is now" : "Set to the camera as it is now", [this, tr, kt] {
+						const double headWas = _tlHead;
+						_tlHead = kt, _tlTrack = tr;
+						if (tr < kTlZoom) _tlCam = tr;
+						TlAddKey();  // (a key within 0.05 s is replaced, its move type kept)
+						_tlHead = headWas;
+					});
+					item("Delete key", [this, tr, k] { _tlTrack = tr, _tlKey = k; TlDeleteKey(); Notify("Key deleted"); });
+				}
+			} else if (_tlPop == kPopAddTrack) {
+				head("Add a track:");
+				item(std::format("Camera {} (another angle: its keys cut to it)", nCams + 1),
+					[this] { TlAddCamera(); });
+				if (true)
+					item(_tl.zooms.empty() ? std::string("Zoom (focal length keys)") : std::format("Zoom {} (another zoom row: its keys take over from there)", _tl.zooms.size() + 1),
+						[this] { TlSnap(); if (const int t = TlAddLane(false); t >= 0) _tlTrack = t, _tlKey = -1; });
+				if (true)
+					item(_tl.focuses.empty() ? std::string("Focus (Point, Link or Target keys)") : std::format("Focus {} (another focus row: its keys take over from there)", _tl.focuses.size() + 1),
+						[this] { TlSnap(); if (const int t = TlAddLane(true); t >= 0) _tlTrack = t, _tlKey = -1; });
+			} else if (_tlPop == kPopExport) {
+				head(std::format("Records {:.1f} s to {:.1f} s as a video ({})", TlRangeStart(), TlRangeEnd(), _tl.outT > 0 || _tl.inT > 0 ? "your In / Out range" : "the whole shot: I / O set a range"));
+				item("Export at 30 fps", [this] { _recFps = 30; TlExport(); });
+				item("Export at 60 fps", [this] { _recFps = 60; TlExport(); });
+				head("Saves to " + [this] { const auto u = _cfg.OutputDir().u8string(); return std::string(u.begin(), u.end()); }());
+				item("Open the video folder", [this] {
+					std::error_code ec;
+					std::filesystem::create_directories(_cfg.OutputDir(), ec);
+					ShellExecuteW(nullptr, L"open", _cfg.OutputDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+				});
+			} else if (_tlPop == kPopMore) {
+				head("When it reaches the end:");
+				static const char* const kEnds[3]{ "Stop", "Loop", "Ping-pong (live world only)" };
+				for (int i = 0; i < 3; ++i) item(kEnds[i], [this, i] { _tlEnd = i; }, _tlEnd == i, true);
+				head("Wait before moving:");
+				for (const double d : { 0.0, 1.0, 2.0, 3.0, 5.0 })
+					item(d == 0 ? std::string("No wait") : std::format("{:g} s", d), [this, d] { _tlDelay = d; }, std::abs(_tlDelay - d) < 0.01, true);
+				head("While playing:");
+				item("Keep the menus up", [this] { _camPathHideUi = false; }, !_camPathHideUi, true);
+				item("Hide the menus", [this] { _camPathHideUi = true; }, _camPathHideUi, true);
+				head("Save for later:");
+				item("Save this timeline", [this] { TlSaveFile(); });
+				TlRefreshFiles();
+				for (int i = 0; i < static_cast<int>(_tlFiles.size()) && i < 12; ++i) {
+					const auto u = _tlFiles[static_cast<std::size_t>(i)].stem().u8string();
+					const auto f = _tlFiles[static_cast<std::size_t>(i)];
+					opts.push_back({ "Load: " + std::string(u.begin(), u.end()), false, [this, f] { TlLoadFile(f); },
+						[this, i] {
+							if (_tlFileDel == i && GetTickCount64() <= _tlFileDelAsk + 3000) _tlFileDel = -1, TlDeleteFile(i);
+							else _tlFileDel = i, _tlFileDelAsk = GetTickCount64();
+						},
+						_tlFileDel == i && now <= _tlFileDelAsk + 3000 });
+				}
+				head("Clean up:");
+				if (_tl.inT >= 0 || _tl.outT >= 0) item("Clear the In / Out range", [this] { TlSnap(); _tl.inT = _tl.outT = -1; });
+				opts.push_back({ now <= _tlClearAsk + 3000 ? "Click again to clear everything" : "Clear the whole timeline", false, [this] {
+					if (GetTickCount64() > _tlClearAsk + 3000) { _tlClearAsk = GetTickCount64(); return; }
+					_tlClearAsk = 0;
+					TlSnap();
+					_tl = TimelineData{}, _tlHead = 0, _tlCam = _tlTrack = 0, _tlKey = -1;
+					Notify("Timeline cleared (Ctrl+Z brings it back)");
+				}, {}, now <= _tlClearAsk + 3000, false, true });
+			} else if (_tlPop == kPopSpot) {
+				const int tr = _tlPopTrack;
+				const double t = _tlPopT;
+				head(std::format("At {:.1f} s:", t));
+				if (tr != -2) item(std::format("Add a {} key here", rowName(tr)), [this, tr, t] {
+					_tlHead = t, _tlTrack = tr, _tlKey = -1;
+					if (tr < kTlZoom) _tlCam = tr;
+					TlAddKey();
+				});
+				item("Move the playhead here", [this, t] { TlApplyAt(t, false); });
+				item("Set the In point here", [this, t] { const double hw = _tlHead; _tlHead = t; TlSetRange(false, false); _tlHead = hw; });
+				item("Set the Out point here", [this, t] { const double hw = _tlHead; _tlHead = t; TlSetRange(true, false); _tlHead = hw; });
+			} else if (_tlPop == kPopRow) {
+				const int tr = _tlPopTrack;
+				if (tr == -2) _tlPop = kPopGameplay, RefreshReplayTakes();  // (drawn next frame)
+				else {
+					head(rowName(tr) + ":");
+					item("Add a key at the playhead", [this, tr] { _tlTrack = tr, _tlKey = -1; if (tr < kTlZoom) _tlCam = tr; TlAddKey(); });
+					if (TlIsFocus(tr)) {
+						head("Focus follows (keys remember it):");
+						const auto names = FocusTrackOptions();
+						const int  fi = FocusTrackIndex();
+						for (int i = 0; i < static_cast<int>(names.size()); ++i)
+							item(i == 0 ? std::string("Point: the + mark") : i == 1 ? std::string("Link") : i == 2 && fi == 2 ? names[2] + " (click to pick again)" : std::string("Target: what the + is on now"),
+								[this, i] { SelectFocusTrack(i); }, i == fi);
+					}
+					item("Clear its keys", [this, tr] {
+						TlSnap();
+						if (auto* vk = TlValueTrack(tr)) vk->clear();
+						else if (tr >= 0 && tr < static_cast<int>(_tl.cams.size())) _tl.cams[static_cast<std::size_t>(tr)].keys.clear();
+						_tlKey = -1;
+					});
+					if (tr < kTlZoom) {
+						if (nCams > 1) opts.push_back({ _tlDelCam == tr && now <= _tlDelAsk + 3000 ? "Click again to delete this camera" : "Delete this camera", false, [this, tr] {
+							if (_tlDelCam == tr && GetTickCount64() <= _tlDelAsk + 3000) _tlDelCam = -1, TlDeleteCamera(tr);
+							else _tlDelCam = tr, _tlDelAsk = GetTickCount64();
+						}, {}, _tlDelCam == tr && now <= _tlDelAsk + 3000, false, true });
+					} else {
+						item("Remove this track", [this, tr] {
+							TlSnap();
+							auto& lanes = TlIsZoom(tr) ? _tl.zooms : _tl.focuses;
+							const int li = tr - (TlIsZoom(tr) ? kTlZoom : kTlFocus);
+							if (li >= 0 && li < static_cast<int>(lanes.size())) lanes.erase(lanes.begin() + li);
+							_tlTrack = 0, _tlKey = -1;
+						});
+					}
+				}
+			}
+			if (_tlPop) {
+				float pw = 0;
+				for (const auto& o : opts) pw = std::max(pw, p.Width(o.label) + (o.del ? p.Width("delete?") + 16 * g : 0.0F));
+				pw += 22 * g;
+				const float ih = 15 * g;
+				float px0 = std::min(_tlPopAt[0], w - pw - 4 * g), py1 = _tlPopAt[1] - 2 * g, py0 = py1 - ih * static_cast<float>(opts.size());
+				if (py0 < 4 * g) py1 += 4 * g - py0, py0 = 4 * g;
+				px0 = std::max(px0, 4 * g);
+				p.Fill(px0, py0, px0 + pw, py1, POPUP_BG);
+				for (std::size_t i = 0; i < opts.size(); ++i) {
+					const auto& o = opts[i];
+					const float iy = py0 + ih * static_cast<float>(i);
+					if (o.header) { p.Text(o.label, px0 + 6 * g, iy + 2 * g, LABEL_COLOR); continue; }
+					const bool hov = mx >= px0 && mx < px0 + pw && my >= iy && my < iy + ih;
+					if (hov) p.Fill(px0, iy, px0 + pw, iy + ih, HOVER_FILL);
+					if (o.cur) p.Text(">", px0 + 6 * g, iy + 2 * g, ACCENT);
+					p.Text(o.label, px0 + 16 * g, iy + 2 * g, o.asking ? ERROR_COLOR : o.cur ? ACCENT : VALUE_COLOR);
+					_tlCtl.push_back({ { px0, iy, px0 + pw, iy + ih }, [this, f = o.pick, keep = o.keepOpen](int b) {
+						if (b != 0) return;
+						const int was = _tlPop;
+						if (f) f();
+						if (!keep && _tlPop == was) _tlPop = 0;
+					} });
+					if (o.del) {
+						const std::string xs = o.asking ? "delete?" : "x";
+						const float xx1 = px0 + pw - 4 * g, xx0 = xx1 - p.Width(xs) - 8 * g;
+						const bool  xh = mx >= xx0 && mx < xx1 && my >= iy && my < iy + ih;
+						p.Text(xs, xx0 + 4 * g, iy + 2 * g, o.asking ? ERROR_COLOR : xh ? ACCENT : HINT_COLOR);
+						_tlCtl.push_back({ { xx0, iy, xx1, iy + ih }, [f = o.del](int b) { if (b == 0) f(); } });
+					}
+				}
+				_tlPopRect = { px0, py0, px0 + pw, py1 };
+			}
+		}
+		if (!_tlPop) _tlPopRect = {};
+
+		// --- drags (polled: the button may be let go outside the strip)
+		if (_tlDrag) {
+			if (!(GetAsyncKeyState(VK_LBUTTON) & 0x8000)) {
+				if (_tlDrag == 2) TlSortKeys(_tlDragCam);
+				_tlDrag = 0, _tlLenHold = 0;
+			} else {
+				double t = std::clamp(static_cast<double>((mx - _tlDragDx - _tlTrackX0) / std::max(1.0F, _tlTrackX1 - _tlTrackX0)) * len, 0.0, len);
+				const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+				if (shift) {  // snap to the nearest key (playhead) or to the playhead (a key)
+					double best = 8.0 * g;
+					const auto snap = [&](double ct) { const float d = std::abs(X(ct) - X(t)); if (d < best) best = d, t = ct; };
+					if (_tlDrag == 1) for (const auto& [tr, k] : allKeyTimes()) snap(keyTime(tr, k));
+					else snap(_tlHead);
+				}
+				if (_tlDrag == 1) {
+					const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+					if (std::abs(t - _tlHead) > 1e-3 || ctrl) TlApplyAt(t, ctrl);
+				} else if (_tlDrag == 2) {
+					double* kt = nullptr;
+					if (auto* vk = TlValueTrack(_tlDragCam)) { if (_tlDragIdx >= 0 && _tlDragIdx < static_cast<int>(vk->size())) kt = &(*vk)[static_cast<std::size_t>(_tlDragIdx)].t; }
+					else if (_tlDragCam >= 0 && _tlDragCam < nCams) {
+						auto& keys = _tl.cams[static_cast<std::size_t>(_tlDragCam)].keys;
+						if (_tlDragIdx >= 0 && _tlDragIdx < static_cast<int>(keys.size())) kt = &keys[static_cast<std::size_t>(_tlDragIdx)].t;
+					}
+					if (kt && std::abs(*kt - t) > 1e-3 && (_tlDragMoved || std::abs(mx - _tlDragDx - X(*kt)) > 3 * g)) {
+						if (!_tlDragMoved) TlSnap();  // (one undo step for the whole drag; _tl itself is not touched by it)
+						*kt = t, _tlDragMoved = true;
+					}
+				}
+			}
+		}
+	}
+
+	bool Photomode::TimelineMouse(const MouseEvent& e, float mx, float my)
+	{
+		const bool inPop = _tlPop && mx >= _tlPopRect[0] && mx < _tlPopRect[2] && my >= _tlPopRect[1] && my < _tlPopRect[3];
+		if (!In(_tlRect, mx, my) && !inPop) {
+			if (_tlPop && (e.type == MouseEv::LeftDown || e.type == MouseEv::RightDown)) _tlPop = 0;
+			return false;
+		}
+		const int b = e.type == MouseEv::LeftDown ? 0 : e.type == MouseEv::RightDown ? 1 : e.type == MouseEv::MiddleDown ? 2 : e.type == MouseEv::Wheel ? (e.wheel > 0 ? 3 : 4) : -1;
+		if (b < 0) return true;
+		if ((b == 3 || b == 4) && !inPop && my >= _tlRowsY0 + _tlRowH && my < _tlRowsYEnd) {  // the wheel over the track rows scrolls them
+			_tlScroll += b == 3 ? -1 : 1;
+			return true;
+		}
+		// buttons, row icons and drop-down rows (last drawn = on top)
+		for (auto it = _tlCtl.rbegin(); it != _tlCtl.rend(); ++it) {
+			const auto& r = it->r;
+			if (mx >= r[0] && mx < r[2] && my >= r[1] && my < r[3]) {
+				const int before = _tlPop;
+				auto fn = it->fn;  // (a copy: the call may change what the list holds)
+				fn(b);
+				if (!inPop && b <= 1 && _tlPop == before) _tlPop = 0;
+				return true;
+			}
+		}
+		if (inPop) return true;
+		if (b <= 1) _tlPop = 0;
+		const float g = Gui();
+		const double len = TlLength();
+		const int nCams = static_cast<int>(_tl.cams.size());
+		const auto timeAt = [&](float x) { return std::clamp(static_cast<double>((x - _tlTrackX0) / std::max(1.0F, _tlTrackX1 - _tlTrackX0)) * len, 0.0, len); };
+		int track = -1;  // -1 none, -2 gameplay
+		for (const auto& [tr, ry] : _tlRowList)
+			if (my >= ry && my < ry + _tlRowH) track = tr;
+		const auto keyTimes = [&](int tr) {
+			std::vector<double> ts;
+			if (auto* vk = TlValueTrack(tr)) for (const auto& k : *vk) ts.push_back(k.t);
+			else if (tr >= 0 && tr < nCams) for (const auto& k : _tl.cams[static_cast<std::size_t>(tr)].keys) ts.push_back(k.t);
+			return ts;
+		};
+		const auto keyAt = [&](int tr) {
+			const auto ts = keyTimes(tr);
+			int best = -1;
+			float bd = 6 * g;
+			for (int k = 0; k < static_cast<int>(ts.size()); ++k) {
+				const float x = _tlTrackX0 + static_cast<float>(ts[static_cast<std::size_t>(k)] / len) * (_tlTrackX1 - _tlTrackX0);
+				if (std::abs(x - mx) < bd) bd = std::abs(x - mx), best = k;
+			}
+			return best;
+		};
+		if (b >= 3) return true;
+		if (_tlPlaying) {  // a left click on the strip pauses it there (then picks / goes to what was clicked)
+			if (b != 0) return true;
+			TlStop(false);
+		}
+		const bool inLane = mx >= _tlTrackX0;
+		if (b == 1) {  // right click: a key's menu, or what to do at that spot
+			if (track == -1 || !inLane) {
+				if (track == -2 && !inLane) _tlPop = kPopGameplay, _tlPopAt = { mx, my }, RefreshReplayTakes();
+				return true;
+			}
+			if (track != -2)
+				if (const int k = keyAt(track); k >= 0) {
+					_tlTrack = track, _tlKey = k;
+					if (track < kTlZoom) _tlCam = track;
+					_tlPop = kPopKey, _tlPopTrack = track, _tlPopKey = k, _tlPopAt = { mx, my };
+					return true;
+				}
+			_tlPop = kPopSpot, _tlPopTrack = track, _tlPopT = timeAt(mx), _tlPopAt = { mx, my };
+			return true;
+		}
+		if (b == 2) {  // middle click: the key's next move type
+			if (track >= 0)
+				if (const int k = keyAt(track); k >= 0) {
+					TlSnap();
+					_tlTrack = track, _tlKey = k;
+					if (int* ease = TlSelEase()) {
+						*ease = (*ease + 1) % 6;
+						Notify(std::format("Key: {}", kTlEases[*ease]));
+					}
+				}
+			return true;
+		}
+		if (my >= _tlRulerY0 && my < _tlRowsY0) {  // ruler: the playhead (the camera follows only with Ctrl)
+			_tlDrag = 1, _tlDragDx = 0;
+			TlApplyAt(timeAt(mx), (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+			return true;
+		}
+		if (track == -2) {
+			if (!inLane) _tlPop = kPopGameplay, _tlPopAt = { mx, my }, RefreshReplayTakes();
+			else _tlDrag = 1, _tlDragDx = 0, TlApplyAt(timeAt(mx), (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+			return true;
+		}
+		if (track >= 0) {
+			if (_tlTrack != track) _tlKey = -1;
+			_tlTrack = track;
+			if (track < kTlZoom) _tlCam = track;
+			if (!inLane) return true;  // the row's name: just picked
+			if (const int k = keyAt(track); k >= 0) {
+				_tlKey = k;
+				const auto tick = GetTickCount64();
+				if (_tlClickTrack == track && _tlClickKey == k && tick - _tlClickMs < 400) {  // double-click: go there
+					_tlClickMs = 0;
+					TlGoToKey(track, k);
+					return true;
+				}
+				_tlClickMs = tick, _tlClickTrack = track, _tlClickKey = k;
+				const double kt = keyTimes(track)[static_cast<std::size_t>(k)];
+				_tlLenHold = len;
+				_tlDrag = 2, _tlDragCam = track, _tlDragIdx = k, _tlDragMoved = false;
+				_tlDragDx = mx - (_tlTrackX0 + static_cast<float>(kt / len) * (_tlTrackX1 - _tlTrackX0));
+				return true;
+			}
+			_tlKey = -1;
+			_tlDrag = 1, _tlDragDx = 0;  // an empty spot: the playhead goes there
+			TlApplyAt(timeAt(mx), (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0);
+		}
+		return true;
 	}
 
 	// The pick-a-value list of the mod: opens upward from its control, the current value in the accent colour.
@@ -4566,7 +5285,7 @@ namespace pm
 	{
 		const float   g = Gui();
 		const Painter p{ dl, g, FONT * g * 1.25F, ImGui::GetFont() };
-		const float   panelTop = h - PANEL_H * g;
+		const float   panelTop = h - PanelH() * g;
 		auto          cells = PageCells();
 		if (_openCell >= static_cast<int>(cells.size())) {
 			_openCell = -1;
@@ -4667,6 +5386,30 @@ namespace pm
 		}
 	}
 
+	void Photomode::DrawTakeName(ImDrawList* dl, float w, float h, double now)
+	{
+		const float   g = Gui();
+		const Painter big{ dl, g, FONT * g * 1.6F, ImGui::GetFont() };
+		const Painter p{ dl, g, FONT * g * 1.25F, ImGui::GetFont() };
+		std::string name;
+		{
+			std::scoped_lock l(_durTypeLock);
+			name = _takeNameStr;
+		}
+		const std::string title = "NAME THIS TAKE";
+		const std::string field = name + (std::fmod(now, 1.0) < 0.55 ? "_" : " ");
+		const std::string hint = "Enter: save with this name    Esc: skip (named by date and time)";
+		const float bw = std::max({ 420 * g, big.Width(field) + 60 * g, p.Width(hint) + 60 * g });
+		const float bh = 150 * g;
+		const float x0 = (w - bw) / 2, y0 = (h - bh) / 2;
+		p.Fill(x0, y0, x0 + bw, y0 + bh, BG, 0.92F);
+		p.Fill(x0, y0, x0 + bw, y0 + 3 * g, ACCENT);
+		p.Text(title, x0 + 24 * g, y0 + 18 * g, ACCENT, true);
+		p.Fill(x0 + 24 * g, y0 + 54 * g, x0 + bw - 24 * g, y0 + 96 * g, METER_TRACK, 0.6F);
+		big.Text(name.empty() && std::fmod(now, 1.0) >= 0.55 ? std::string(" ") : field, x0 + 34 * g, y0 + 62 * g, VALUE_COLOR, true);
+		p.Text(hint, x0 + 24 * g, y0 + 112 * g, LABEL_COLOR, true, 0.85F);
+	}
+
 	void Photomode::DrawToasts(ImDrawList* dl, float w, float h, double now)
 	{
 		std::scoped_lock l(_toastLock);
@@ -4675,7 +5418,7 @@ namespace pm
 		const float   g = Gui();
 		const Painter p{ dl, g, FONT * g * 1.25F, ImGui::GetFont() };
 		// like Minecraft's action-bar message: centred above the readout / panel, fading out
-		float y = h - (_cameraOn && _panelOpen ? PANEL_H + 30 : 44) * g;
+		float y = h - (_cameraOn && _panelOpen ? PanelH() + 30 : 44) * g;
 		for (auto it = _toasts.rbegin(); it != _toasts.rend(); ++it) {
 			const float a = static_cast<float>(std::clamp((it->until - now) / 0.5, 0.0, 1.0));
 			p.Centered(it->text, w / 2, y, it->error ? ERROR_COLOR : VALUE_COLOR, true, a);

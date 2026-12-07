@@ -11,6 +11,7 @@
 #include "ScreenLights.h"
 #include "Settings.h"
 #include "Shutter.h"
+#include "VideoRecorder.h"
 #include "CleanShot.h"
 
 #include <Windows.h>
@@ -23,6 +24,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -146,6 +148,7 @@ namespace pm
 		bool       InitOverlayGL(HDC a_dc);
 		bool       InitOverlayVk();
 		bool          _vkFrame = false;  // this frame came from vkQueuePresentKHR
+		bool          _vkSeen = false;   // the game has presented through Vulkan (DXGI presents are not ours then)
 		void*         _vkKey = nullptr;
 		HWND          _vkHwnd = nullptr;
 		std::uint32_t _vkW = 0, _vkH = 0;
@@ -269,6 +272,8 @@ namespace pm
 		ShootFlow         _flow;
 		bool              _doubleExposure = false;
 		Accumulator       _doubleFirst;
+		int               _doubleBlend = 0;    // 0 Even, 1 Screen, 2 Lighten, 3 Darken (Accumulator::Blend)
+		int               _doubleBalance = 4;  // the second shot's share: (index + 1) x 10 %
 		std::filesystem::path _doublePending;
 		std::atomic<int>  _doubleWriteResult{ 0 }; // 0 idle, 1 saving, 2 completed, -1 retry
 		void              ToggleDoubleExposure();
@@ -375,7 +380,7 @@ namespace pm
 		void  UpdateFocusLock();
 		void  LockFocus(float units, const PmCameraPose& p);
 		float AfDistance() const;  // world units: the held distance, else a fresh measurement (0 = none)
-		bool       _exposureLinked = true;  // shutter / aperture / ISO change brightness like a real camera
+		bool       _exposureLinked = false;  // shutter / aperture / ISO change brightness like a real camera
 		float      _charFillGain = 1.0F;    // lab: character fill strength (`wlight charfill 1 <gain>`)
 		bool       _charFill = false;
 		float      _liftScale = 0.6F;       // share of the Scene Light stops the night lift takes back (`wlight liftscale <x>`). ESTIMATE: lab k86 (01:00, keeper, default Spot): 0.6 gives the lit face / floor the brightness they have with Realistic Exposure off (1.0 blew them out)        // game lights also light characters by the screen light (`wlight charfill 0|1`)
@@ -639,10 +644,12 @@ namespace pm
 			float                radius = 1.0F;  // metres
 			float                seed = 1.0F;
 			float                hue = 32.0F;
+			float                toCam = 0.0F;  // metres pulled towards the camera when drawn (replay glows round a body)
 		};
 		static constexpr std::size_t kMaxSceneFx = 12;
 		static constexpr const char* kSceneFxNames[8]{ "Smoke", "Explosion", "Sparks", "Fire", "Dust Cloud", "Embers", "Magic Glow", "Steam" };
 		std::vector<SceneFx> _sceneFx;
+		std::vector<SceneFx> _replayFx;  // explosions of bombs that went off in the playing take (drawn, never edited or saved)
 		int                  _fxSel = -1;    // the effect being edited (Studio > Effects), -1 = the list
 		bool                 _fxEditing = false;
 		std::uint64_t        _sceneHoldWho = 0;      // Move to Hand / Back: the character it goes on
@@ -687,6 +694,7 @@ namespace pm
 		void                               ResetTimeAndWeather();
 		int                                _dayHour = -1;
 		bool                               _draggingDayHour = false;
+		bool                               _holdDayPending = false;  // the camera opened: hold the time of day once the game's clock can be held
 		bool                               _openDayTimeValid = false;
 		bool                               _dayTimeChanged = false;
 		double                             _openDayTimeSec = 0.0;
@@ -740,7 +748,7 @@ namespace pm
 		float                              _camPathDelay = 0.0F;  // start delay before movement (0..5 s slider, typed 0..30)
 		int                                _camPathEase = 0;      // 0 Smooth, 1 Linear, 2 Ease In, 3 Ease Out, 4 Slow Smooth
 		int                                _camPathMode = 0;      // 0 Once, 1 Ping-Pong, 2 Loop
-		bool                               _camPathHideUi = true;
+		bool                               _camPathHideUi = false;  // (the user 2026-12-06: keep the timeline up while it plays, to pause and edit)
 		bool                               _camPathPlaying = false;
 		bool                               _camPathWasClean = false;
 		bool                               _camPathEscPrev = false;
@@ -749,16 +757,35 @@ namespace pm
 		std::int64_t                       _camPathStartQpc = 0;
 		double                             _camPathElapsed = 0.0;
 		// ---- 3D Focus Lock & Character Tracking (works in normal camera & Camera Motion)
-		int                                _focusTrackMode = 0;      // 0 Off, 1 Locked Spot, 2 Link, 3 Studio actor
-		std::uint64_t                      _focusTrackActorId = 0;
-		std::array<double, 3>              _focusTrackSpot{};
-		bool                               _focusTrackSpotValid = false;
+		// Focus follows (the user 2026-12-07: "one for the focus point (our + icon), one for locking to link, and one locking to target"):
+		// 0 Point = autofocus at the + mark, 2 Link (the take's Link while one plays), 3 Target = what the + was on when picked (a
+		// character, monster, the take's bomb ..., followed as it moves; scenery: that spot). (1 was the old "Locked Spot" = Target.)
+		struct FocusTarget
+		{
+			int                   kind = 0;      // 0 a spot, 1 a Studio character (id), 2 a take's track, 3 a live character (actor)
+			std::array<double, 3> spot{};        // kind 0: the place (photomode axes, game units)
+			std::uint64_t         id = 0;
+			int                   track = -1;
+			std::array<double, 3> offset{};      // from the thing's place to the picked spot (so the focus stays on that part of it)
+			std::string           name;
+		};
+		int                                _focusTrackMode = 0;
+		FocusTarget                        _focusTarget;
+		bool                               _focusTargetValid = false;
+		bool                               _focusRetarget = false;   // a new focus point was picked in Target mode: pick what is there
 		float                              _focusTrackDistM = 0.0F;
-		bool                               LockFocusToCurrentSpot(bool notify = true);
+		bool                               LockFocusToCurrentSpot(bool notify = true);  // (picks the Target)
+		bool                               PickFocusTarget(FocusTarget& out, double& distM, bool notify);
+		bool                               FocusTargetPlace(const FocusTarget& t, std::array<double, 3>& out, double upm) const;
 		void                               UpdateFocusTrack();
 		std::vector<std::string>           FocusTrackOptions() const;
 		int                                FocusTrackIndex() const;
 		void                               SelectFocusTrack(int index);
+		std::string                        FocusModeLabel(int mode, const FocusTarget* t) const;
+		// the timeline's Focus keys while playing: their mode (and the + mark / target) win over the user's
+		struct TlFocusNow { bool active = false; int mode = 0; float u = 0.5F, v = 0.5F; FocusTarget target; bool hasTarget = false; };
+		TlFocusNow                         _tlFocusOv;
+		[[nodiscard]] bool                 TlFocusAt(double t, TlFocusNow& out) const;
 		// Inline keyboard typing for Motion duration & per-track segment durations
 		std::atomic<bool>                  _durTyping{ false };
 		int                                _durTypeTarget = -1;   // -1 total, -2 delay, 0..6 cam seg, 10..16 zoom seg, 20..26 focus seg
@@ -775,6 +802,189 @@ namespace pm
 		void                               StartCameraPath();
 		void                               StopCameraPath(bool notify = false);
 		void                               UpdateCameraPath();
+		// ---- Replay timeline (the Replay tab, 2026-12-06): camera tracks with keys, hard cuts between cameras, and an optional
+		// gameplay track (a recorded take) under them. Without a take the cameras move through the live world (time running or
+		// frozen). Playback reuses the camera-path machinery (_camPathPlaying stays true while it plays: same guards).
+		struct TlKey
+		{
+			double       t = 0;          // seconds on the timeline
+			PmCameraPose pose{};
+			double       focalMm = 50;
+			double       focusM = 0;     // 0 = autofocus
+			int          ease = 0;       // the move from this key to the next: 0 Smooth, 1 Linear, 2 Hold (cut to the next key)
+		};
+		struct TlCamera { std::vector<TlKey> keys; bool on = true; };  // on: the eye on its row (off = left out when playing)
+		struct TlCut { double t = 0; int cam = 0; };  // (old saves only: cuts are now made by keys)
+		// a Zoom (focal mm) or Focus key. Focus keys: mode -1 = a fixed distance (v metres, older saves), 0 Point (the + mark at u, v2;
+		// two Point keys in a row move the mark between them), 2 Link, 3 Target (target)
+		struct TlValueKey { double t = 0; double v = 0; int ease = 0; int mode = -1; float u = 0.5F, v2 = 0.5F; FocusTarget target; };
+		struct TlValueLane { std::vector<TlValueKey> keys; bool on = true; };  // a Zoom or Focus row (on: its eye)
+		struct TimelineData
+		{
+			std::vector<TlCamera>   cams{ TlCamera{} };  // the camera with the latest key at or before t is the one shown (Flashback-like cuts)
+			std::vector<TlCut>      cuts;
+			// Zoom / Focus rows, as many as wanted (+ TRACK; the user 2026-12-06 "i can only add one zoom and focus track"): like the
+			// cameras, the row with the latest key at or before t is the one used; before any key the zoom / focus stay as the user has them
+			std::vector<TlValueLane> zooms, focuses;
+			double                  length = 10.0;       // (old saves; the strip's length now follows the keys, the take and the range)
+			double                  inT = -1, outT = -1;                  // the In / Out range (I / O keys): what Play and Export Video use
+		};
+		std::vector<TimelineData>          _tlUndo, _tlRedo;     // Ctrl+Z / Ctrl+Y on the Replay tab (50 steps)
+		void                               TlSnap();             // before a change: the timeline as it was goes on the undo list
+		bool                               _tlKeyWas[8]{};       // I, O, Delete, Ctrl+Z, Ctrl+Y, Ctrl held, Home, End (edges on the Replay tab)
+		int                                _tlPopTrack = -1, _tlPopKey = -1;  // what a row / key menu is for
+		double                             _tlPopT = 0;          // where an empty spot was right-clicked
+		bool                               _tlExporting = false; // Export Video: a recorded run from In to Out
+		int                                _tlEndWas = 0;
+		double                             _tlLenHold = 0;       // the strip's length held while a key is dragged
+		ULONGLONG                          _tlClickMs = 0;       // double-click on a key: the camera goes there
+		int                                _tlClickTrack = -1, _tlClickKey = -1;
+		std::vector<std::pair<int, float>> _tlRowList;           // the strip's rows this frame: track (-2 gameplay, cameras, kTlZoom, kTlFocus), top y
+		void                               TlExport();
+		void                               TlSetRange(bool out, bool clear);
+		void                               TlGoToKey(int track, int key);
+		[[nodiscard]] double               TlRangeStart() const;
+		[[nodiscard]] double               TlRangeEnd() const;
+		static constexpr int               kTlZoom = 1000000, kTlFocus = 2000000;  // _tlTrack values: cameras 0.., Zoom row i = kTlZoom + i, Focus row i = kTlFocus + i
+		static constexpr int               kTlMaxLanes = 1000000;  // (only the width of a track number: no limit on rows, the user 2026-12-07)
+		static bool                        TlIsZoom(int t) { return t >= kTlZoom && t < kTlZoom + kTlMaxLanes; }
+		static bool                        TlIsFocus(int t) { return t >= kTlFocus && t < kTlFocus + kTlMaxLanes; }
+		TlValueLane*                       TlLane(int track);    // a Zoom / Focus row (nullptr: a camera, gameplay, or no such row)
+		int                                TlAddLane(bool focus); // a new Zoom / Focus row (its track id; -1: all used)
+		// playback: the camera / zoom / focus keys take over only once the playhead reaches one of their keys (the user 2026-12-06:
+		// "the camera keeps snapping to its keyed position when i hit play, it should only do that if it hits the actual key point")
+		bool                               _tlArmCam = false, _tlArmZoom = false, _tlArmFocus = false;
+		double                             _tlArmPrev = 0;
+		void                               TlArm(double from, double to, bool inclusiveFrom);
+		int                                _tlTrack = 0;         // the selected row: a camera index, kTlZoom or kTlFocus
+		bool                               _tlSpaceWas = false;  // Space plays / pauses on the Replay tab (held: no fly-up)
+		bool                               _tlSpaceHold = false;
+		bool                               _tlFlying = false;    // right mouse held while the timeline plays: the camera is the user's
+		bool                               _tlFlyLock = false;   // the fly keys held by the Replay tab (released with the right mouse button)
+		ULONGLONG                          _tlDelAsk = 0;        // a camera's x clicked once (a second click within 3 s deletes it)
+		int                                _tlDelCam = -1;
+		void                               TlDeleteCamera(int cam);
+		void                               TimelineKeys();
+		double                             TlCurrentFocusM();
+		std::vector<TlValueKey>*           TlValueTrack(int track);
+		TimelineData                       _tl;
+		double                             _tlHead = 0;          // the playhead (seconds)
+		int                                _tlCam = 0;           // the selected camera track
+		int                                _tlKey = -1;          // the selected key on it
+		int                                _tlCut = -1;          // the selected cut
+		bool                               _tlPlaying = false;
+		int                                _tlEnd = 0;           // at the end: 0 stop, 1 loop, 2 ping-pong (live world only; with a take: loop)
+		double                             _tlDelay = 0;         // seconds before the run starts moving (0..10)
+		int                                _tlDir = 1;           // ping-pong: +1 forwards, -1 backwards
+		bool                               _tlUseTake = false;   // the gameplay track plays the chosen take (off = the live world)
+		double                             _tlStartHead = 0;
+		std::int64_t                       _tlStartQpc = 0;
+		double                             _tlEndAt = -1;        // (Hide UI: held 0.25 s on the last frame)
+		int                                _tlDrag = 0;          // 0 none, 1 playhead, 2 key, 3 cut
+		int                                _tlDragCam = -1, _tlDragIdx = -1;
+		float                              _tlDragDx = 0;
+		bool                               _tlDragMoved = false;
+		mutable float                      _tlRect[4]{};
+		float                              _tlTrackX0 = 0, _tlTrackX1 = 0, _tlRulerY0 = 0, _tlRowsY0 = 0, _tlRowH = 0, _tlLane0 = 0;
+		float                              _tlRowsYEnd = 0;          // bottom of the shown rows (the wheel scrolls them there)
+		std::array<bool, 3>                _tlFold{};                // folded groups: cameras, zooms, focuses (the user 2026-12-07: many tracks fill the screen)
+		int                                _tlScroll = 0;            // first track row shown when they don't all fit
+		struct TlCtl
+		{
+			std::array<float, 4>     r{};
+			std::function<void(int)> fn;  // 0 left click, 1 right click, 2 middle click, 3 wheel up, 4 wheel down
+		};
+		std::vector<TlCtl>                 _tlCtl;               // everything clickable on the strip this frame (later = on top)
+		int                                _tlPop = 0;           // the open drop-down: 0 none, 1 takes, 2 focus, 3 key move
+		std::array<float, 2>               _tlPopAt{};
+		std::array<float, 4>               _tlPopRect{};
+		int*                               TlSelEase();  // the selected key's move type (nullptr: none)
+		ULONGLONG                          _tlTakeDelAsk = 0;    // a take's x clicked once (a second click within 3 s deletes it)
+		int                                _tlTakeDel = -1;
+		// saved timelines (the user 2026-12-07: "a way to save our timeline in case we wanna work on it later"): <dll>\timelines\*.pmtimeline
+		std::vector<std::filesystem::path> _tlFiles;
+		ULONGLONG                          _tlFilesAt = 0, _tlFileDelAsk = 0;
+		int                                _tlFileDel = -1;
+		void                               TlRefreshFiles(bool force = false);
+		void                               TlSaveFile();
+		void                               TlLoadFile(const std::filesystem::path& f);
+		void                               TlDeleteFile(int index);
+		ULONGLONG                          _tlClearAsk = 0;
+		void                               TlDeleteTake(int index);
+		[[nodiscard]] bool                 TimelineShown() const;
+		[[nodiscard]] double               TlLength() const;
+		[[nodiscard]] int                  TlLiveCam(double t) const;
+		bool                               TlEval(double t, PmCameraPose& pose, double& focalMm, double& focusM) const;
+		void                               TlApplyAt(double t, bool a_moveCamera = true);  // false: only the playhead and the take (scrubbing without Ctrl)
+		void                               TlAddKey();
+		void                               TlDeleteKey();
+		void                               TlAddCamera();
+		void                               TlCutHere();
+		void                               TlSortKeys(int cam);
+		void                               TlPlay();
+		void                               TlStop(bool a_notify);
+		void                               TimelineCommand(const std::string& a);
+		void                               UpdateTimeline();
+		void                               DrawTimeline(ImDrawList* dl, float w, float h);
+		bool                               TimelineMouse(const MouseEvent& e, float mx, float my);
+		static std::string                 EncodeTimeline(const TimelineData& tl);
+		static std::optional<TimelineData> DecodeTimeline(const std::vector<std::string>& lines);
+		// ---- Video recording (VideoRecorder.h): the shown picture + the game's sound into an .mp4, no other program needed
+		std::unique_ptr<rec::Recorder>     _rec;
+		bool                               _camPathRecord = false;   // Motion: record the move when Play is pressed
+		// Replay (Motion tab): the game's own input recording plays a recorded stretch of gameplay again while the camera is free
+		bool                               _replayStandInFirst = true;  // no stand-in asked for yet in this replay
+		std::set<std::string>              _replayMissing;               // packs logged as missing from the catalog
+		double                             _replayLastT = 0;
+		// naming a take (F11 stopped it): a box asks for a name; Enter renames the files, Esc keeps the date name
+		std::atomic<bool>                  _takeNaming{ false };
+		std::string                        _takeNameStr;              // guarded by _durTypeLock
+		std::filesystem::path              _takeNameFile;             // the take being named
+		bool                               _takeNamePending = false;  // stopped with the camera closed: asked when it opens
+		void BeginTakeName();
+		void EndTakeName(bool a_save);
+		void DrawTakeName(ImDrawList* a_dl, float a_w, float a_h, double a_now);          // the replay time seen last (a jump back = it looped)
+		ULONGLONG                          _replayDeleteAsk = 0;      // when Delete Take was clicked once (a second click within 3 s deletes)
+		std::vector<std::filesystem::path> _replayTakes;             // files in <dll folder>/replays, newest first
+		int                                _replaySel = -1;
+		bool                               _replayWithMove = true;   // the camera move also starts the selected take
+		bool                               _replayFromPath = false;  // the running replay was started by the camera move
+		static constexpr std::array<float, 4> kReplaySpeeds{ 0.25F, 0.5F, 1.0F, 2.0F };
+		int                                _replaySpeedSel = 2;      // 1x
+		bool                               _replayLoop = true;
+		bool                               _replaySound = false;     // the playing take has its sound
+		bool                               _replayFrozePaused = false;
+		std::set<std::string>              _replayLootBlocked;         // loot packs taken away near the live Link until the take starts over
+		double                             _replayClockT = -1;         // the replay's time at the last present (a jump back sets the take's time of day again)
+		void                               ReplaySetClock();  // frozen time paused the replay (goes on with time)
+		std::string                        _replayFollow;              // test: replay follow <model prefix> [metres]: the camera follows it
+		double                             _replayFollowDist = 4, _replayFollowSide = 0;
+		std::vector<hookshot::SceneActor>  _replayStandIns;            // spawned to draw recorded characters / items not in the world now
+		int                                _replayStandInStep = 0;     // 0 not asked yet, 1 asked once, 2 asked again (later spawns)
+		double                             _replayStandInAt = 0;
+		double                             _replayRestartAt = 0;      // the take starts again then (once the stand-ins are spawned)
+		void                               UpdateReplayStandIns();
+		int                                _replayState = 0;         // 0 idle, 1 recording gameplay, 2 replaying (as the game last said)
+		std::filesystem::path              _replayRecFile;
+		int                                _replayStepWas = -1;      // the game's real-time step row before a take / replay switched it to whole steps (-1 = not switched)
+		void                               ReplayStep(bool a_whole);
+		int                                _replayPending = 0;       // 1 = start recording, 2 = start the replay, once the step switch has settled
+		int                                _replayPendingFrames = 0;
+		void                               RefreshReplayTakes();
+		void                               ToggleGameplayRecording();
+		bool                               StartReplay();
+		void                               StopReplay(bool a_notify);
+		void                               UpdateReplay();
+		[[nodiscard]] bool                 ReplayAvailable() const;
+		bool                               _recFromPath = false;     // this recording ends with the camera move
+		bool                               _camPathHideUiWas = true; // (Hide UI is forced on while a move is recorded)
+		int                                _recFps = 60;             // the video's frame rate
+		bool                               _recAudio = true;
+		bool                               _recSystemAudio = false;  // everything on the speakers instead of the game only
+		ULONGLONG                          _recArmMs = 0;            // a recorded move waits (up to 3 s) for the encoder before it starts
+		bool                               StartRecording(const std::wstring& tag);
+		void                               StopRecording();
+		void                               UpdateRecording();  // every frame, before the renderer's Submit
 		std::vector<std::array<float, 6>>  _lwRows;  // per row: x0, y0, x1, y1, value-area x0, x1
 		int                                _lwHover = -1, _lwSel = 0, _lwDrag = -1;
 		float                              _lwDragPrevX = 0.0F, _lwDragVal = 0.0F;
@@ -807,6 +1017,14 @@ namespace pm
 		void RecordSceneUndoIfChanged();
 		bool UndoScene();
 		bool RedoScene();
+		// Lights have their own undo (Ctrl+Z / Ctrl+Y on the Lights page; the user 2026-12-06: undo did nothing for a light's angle)
+		std::vector<std::vector<WorldLight>> _wlUndo, _wlRedo;
+		std::vector<WorldLight>              _wlLastSnap;
+		bool                                 _wlSnapInit = false;
+		void RecordLightUndoIfChanged();
+		static bool SameLights(const std::vector<WorldLight>& a, const std::vector<WorldLight>& b);
+		bool UndoLights();
+		bool RedoLights();
 	std::unordered_map<std::uint64_t, std::uint64_t> _eyePending;  // characters whose eye sliders wait for what their new face does to the eyes (until this tick)
 		bool _sceneEditing = false;
 		std::uint64_t _nextSceneActor = 1;
@@ -907,6 +1125,7 @@ namespace pm
 			std::optional<bool>                              hidePlayer;
 			std::optional<int>                               dayMinutes;  // the game's time of day (minutes since midnight)
 			std::optional<int>                               hideWorld;  // Hide Monsters / NPCs / Animals bits
+			std::optional<TimelineData>                      timeline;   // the Replay timeline (cameras, keys, cuts)
 			float                                            ambient = 1.0F, contact = 0.0F, gain = 1.0F, bounce = 1.0F;
 		};
 		std::vector<SaveState> _states;
@@ -1004,13 +1223,14 @@ namespace pm
 		// The camera the picture on screen was drawn from: the requested camera reaches the screen a few presents later (the
 		// game builds its frame from it, then it is drawn and presented), so screen effects placed in the world (storm
 		// clouds, rain, snow) use the pose from `_shownLag` presents ago, or they run ahead of the picture while it turns.
-		bool               GetShownCamera(PmCameraPose& cp) const;
+		bool               GetShownCamera(PmCameraPose& cp, bool a_overlay = false) const;
+		int                _iconLagSel = 0;  // test (iconlag <presents>, -1 auto): the drawn icons only; 0 = auto, else (n - 1) * 0.5 presents
 		bool               GetFxCamera(PmCameraPose& cp) const;
 		void               RecordShownCamera();
-		std::array<PmCameraPose, 16> _poseHist{};
-		std::array<bool, 16>         _poseHistOk{};
+		std::array<PmCameraPose, 48> _poseHist{};
+		std::array<bool, 48>         _poseHistOk{};
 		unsigned                     _poseHistAt = 0;
-		float                        _shownLag = 2.5F;  // presents; measured in the lab (Longshot, 720p): clouds led the picture by about 2.5 (`fxlag`)
+		float                        _shownLag = -1.0F;  // presents; -1 = automatic (2.5 without frame generation, 10.5 with it: GetShownCamera); `fxlag`
 		void               ToRender(float u, float v, float& ru, float& rv) const;  // frame (0..1) -> rendered image (0..1)
 		float              TraceAtFocus() const;  // adapter ray trace, else the depth buffer (universal)
 		double             DepthToMetres(float a_deviceDepth) const;
@@ -1063,7 +1283,11 @@ namespace pm
 		int                _openHover = 0, _openScroll = 0;
 		float              _popup[4]{};
 		std::vector<float> _tabX;
+		float              _hideBtn[4]{};    // HIDE PHOTOMODE (Clean View): the user 2026-12-07
+		bool               _cleanPanelWas = false;  // the panel was open when Clean View began (it opens again after)
 		float              _resetPage[4]{}, _resetAll[4]{}, _moreX[4]{}, _pageBtn[4]{}, _pagePrevBtn[4]{}, _prevTab[4]{}, _nextTab[4]{};
+		[[nodiscard]] bool  ReplayPanel() const;  // the Replay tab: the bottom panel is only its tab bar (no shutter, no controls row)
+		[[nodiscard]] float PanelH() const;       // the bottom panel's height in GUI units
 		mutable float      _shootBtn[3]{};  // the round shutter button in the middle of the panel: centre x, y, radius
 		mutable float      _keysBtn[4]{};  // the KEYS button, top right
 		struct HelpKeyHit { float r[4]{}; Action action{}; };
@@ -1237,6 +1461,9 @@ namespace pm
 		std::string               _importedLutName;
 		void                      SetImportedLut(std::optional<film::Lut3D> cube, std::string name = {}, std::string data = {});
 		std::atomic<bool>         _recipeDialogOpen{ false };
+		std::atomic<ULONGLONG>    _dialogClosedMs{ 0 };
+		bool                      FileDialogOpen() const;
+		bool                      _dialogWas = false;
 		std::mutex                _recipeImportLock;
 		std::filesystem::path     _recipeImport;
 		void                      OpenRecipeDialog(bool exporting);

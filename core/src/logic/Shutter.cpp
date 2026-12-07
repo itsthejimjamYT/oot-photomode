@@ -145,6 +145,31 @@ namespace pm
 		return true;
 	}
 
+	bool Accumulator::Blend(const Accumulator& first, int mode, float second)
+	{
+		if (!_count || !first._count || _w != first._w || _h != first._h) return false;
+		second = std::clamp(second, 0.0F, 1.0F);
+		const float invB = static_cast<float>(1.0 / WeightSum());
+		const float invA = static_cast<float>(1.0 / first.WeightSum());
+		if (mode <= 0) {
+			for (std::size_t i = 0; i < _sum.size(); ++i) _sum[i] = first._sum[i] * invA * (1.0F - second) + _sum[i] * invB * second;
+		} else {
+			const float k = second * 2.0F;
+			for (std::size_t i = 0; i < _sum.size(); ++i) {
+				const float a = LinearToSrgb(first._sum[i] * invA);
+				const float b = LinearToSrgb(_sum[i] * invB);
+				float out;
+				if (mode == 1) out = 1.0F - (1.0F - a) * (1.0F - std::clamp(b * k, 0.0F, 1.0F));       // Screen
+				else if (mode == 2) out = std::max(a, std::clamp(b * k, 0.0F, 1.0F));                    // Lighten
+				else out = std::min(a, std::clamp(1.0F - (1.0F - b) * k, 0.0F, 1.0F));                   // Darken
+				_sum[i] = SrgbToLinear(std::clamp(out, 0.0F, 1.0F));
+			}
+		}
+		_count = 1;
+		_wsum = 1.0;
+		return true;
+	}
+
 	namespace
 	{
 		constexpr std::uint32_t kExposureMagic = 0x31455850; // PXE1

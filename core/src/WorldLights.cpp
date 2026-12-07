@@ -10,6 +10,7 @@
 #include "HookshotAdapter.h"
 #include "Log.h"
 #include "Photomode.h"
+#include "VideoRecorder.h"
 #include "VkDepth.h"
 
 #include <imgui.h>
@@ -19,6 +20,8 @@
 #include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
+#include <filesystem>
 #include <format>
 #include <fstream>
 #include <iomanip>
@@ -29,6 +32,15 @@ namespace pm
 {
 	namespace
 	{
+		// a take file name (take_YYYYMMDD_HHMMSS) as a short label that fits the menu: "Dec 4  14:15:38"
+		std::string TakeLabel(const std::filesystem::path& a_file)
+		{
+			const auto n = a_file.stem().string();
+			int y = 0, mo = 0, d = 0, h = 0, mi = 0, se = 0;
+			if (std::sscanf(n.c_str(), "take_%4d%2d%2d_%2d%2d%2d", &y, &mo, &d, &h, &mi, &se) != 6 || mo < 1 || mo > 12) return n;
+			static constexpr const char* kMonth[]{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+			return std::format("{} {}  {:02}:{:02}:{:02}", kMonth[mo - 1], d, h, mi, se);
+		}
 		constexpr double kRad = 3.14159265358979 / 180.0;
 		constexpr float kSceneJointHandleMetres = 0.28F;
 		constexpr ImU32 kGizmoAxis[]{ IM_COL32(240, 70, 70, 255), IM_COL32(110, 220, 80, 255), IM_COL32(70, 130, 255, 255) };
@@ -181,16 +193,25 @@ namespace pm
 	std::array<float, 121> Photomode::FxObjectPack() const
 	{
 		std::array<float, 121> pack{};
-		if (!_cameraOn || _sceneFx.empty()) return pack;
+		if (!_cameraOn || (_sceneFx.empty() && _replayFx.empty())) return pack;
 		PmCameraPose cp{};
 		if (!GetFxCamera(cp)) return pack;
 		const auto pose = cam::Pose{ { cp.position[0], cp.position[1], cp.position[2] }, cp.pitch, cp.yaw, cp.roll };
 		const auto f = cam::Forward(pose), r = cam::Right(pose), u = cam::Up(pose);
 		const double upm = cp.unitsPerMeter > 0 ? cp.unitsPerMeter : 100.0;
 		std::size_t n = 0;
-		for (const auto& fx : _sceneFx) {
+		std::vector<const SceneFx*> all;
+		for (const auto& fx : _sceneFx) all.push_back(&fx);
+		for (const auto& fx : _replayFx) all.push_back(&fx);
+		for (const auto* pfx : all) {
+			const auto& fx = *pfx;
 			if (n >= kMaxSceneFx || fx.amount <= 0.001F) continue;
-			const double dx = (fx.pos[0] - cp.position[0]) / upm, dy = (fx.pos[1] - cp.position[1]) / upm, dz = (fx.pos[2] - cp.position[2]) / upm;
+			double dx = (fx.pos[0] - cp.position[0]) / upm, dy = (fx.pos[1] - cp.position[1]) / upm, dz = (fx.pos[2] - cp.position[2]) / upm;
+			if (fx.toCam > 0.0F) {  // (pulled towards the camera: a glow round a body is not hidden by the body's own front)
+				const double d = std::sqrt(dx * dx + dy * dy + dz * dz);
+				const double k = d > fx.toCam + 0.05 ? (d - fx.toCam) / d : 1.0;
+				dx *= k, dy *= k, dz *= k;
+			}
 			float* o = &pack[1 + 10 * n];
 			o[0] = static_cast<float>(fx.type);
 			o[1] = std::clamp(fx.amount, 0.0F, 1.0F);
@@ -844,6 +865,68 @@ namespace pm
 		return true;
 	}
 
+	// What the user set on a light (the view-space fields are refilled every frame; a light on the camera moves by itself)
+	bool Photomode::SameLights(const std::vector<WorldLight>& la, const std::vector<WorldLight>& lb)
+	{
+		const auto same = [](const WorldLight& a, const WorldLight& b) {
+			const auto& x = a.look;
+			const auto& y = b.look;
+			const bool place = a.follow && b.follow ? std::equal(a.followOff, a.followOff + 3, b.followOff)
+			                                        : std::equal(a.pos, a.pos + 3, b.pos) && a.yaw == b.yaw && a.pitch == b.pitch;
+			return place && a.roll == b.roll && a.on == b.on && a.native == b.native && a.fixture == b.fixture && a.follow == b.follow &&
+				a.reflSurface == b.reflSurface && a.reflSize == b.reflSize && x.type == y.type && x.kelvin == y.kelvin && x.hue == y.hue &&
+				x.sat == y.sat && x.power == y.power && x.radius == y.radius && x.coneDeg == y.coneDeg && x.soft == y.soft &&
+				x.diffuseSoftness == y.diffuseSoftness && x.spec == y.spec && x.shadow == y.shadow && x.affect == y.affect;
+		};
+		return la.size() == lb.size() && std::equal(la.begin(), la.end(), lb.begin(), same);
+	}
+
+	void Photomode::RecordLightUndoIfChanged()
+	{
+		// one step per finished change: nothing while a gizmo or slider drag is in progress
+		if (_wlDrag.mode != 0 || _lwDrag >= 0) return;
+		if (!_wlSnapInit) {
+			_wlLastSnap = _wl;
+			_wlSnapInit = true;
+			return;
+		}
+		if (SameLights(_wl, _wlLastSnap)) return;
+		_wlUndo.push_back(_wlLastSnap);
+		if (_wlUndo.size() > 50) _wlUndo.erase(_wlUndo.begin());
+		_wlRedo.clear();
+		_wlLastSnap = _wl;
+	}
+
+	bool Photomode::UndoLights()
+	{
+		if (_wlUndo.empty()) return false;
+		_wlRedo.push_back(_wl);
+		if (_wlRedo.size() > 50) _wlRedo.erase(_wlRedo.begin());
+		_wl = std::move(_wlUndo.back());
+		_wlUndo.pop_back();
+		_wlLastSnap = _wl;
+		_wlSel = std::clamp(_wlSel, -1, static_cast<int>(_wl.size()) - 1);
+		_wlDrag = {};
+		_lwDrag = -1;
+		Notify("Undo");
+		return true;
+	}
+
+	bool Photomode::RedoLights()
+	{
+		if (_wlRedo.empty()) return false;
+		_wlUndo.push_back(_wl);
+		if (_wlUndo.size() > 50) _wlUndo.erase(_wlUndo.begin());
+		_wl = std::move(_wlRedo.back());
+		_wlRedo.pop_back();
+		_wlLastSnap = _wl;
+		_wlSel = std::clamp(_wlSel, -1, static_cast<int>(_wl.size()) - 1);
+		_wlDrag = {};
+		_lwDrag = -1;
+		Notify("Redo");
+		return true;
+	}
+
 	void Photomode::ResetSceneJoint()
 	{
 		if (!SceneJointTarget() || _sceneJointSel < 0) return;
@@ -1114,7 +1197,7 @@ namespace pm
 	void Photomode::DrawSceneActors(ImDrawList* dl, float g) const
 	{
 		PmCameraPose camera{};
-		if (!_panelOpen || ActiveTabName() != "Studio" || !GetShownCamera(camera)) return;
+		if (!_panelOpen || ActiveTabName() != "Studio" || !GetShownCamera(camera, true)) return;
 		if (SceneJointTarget()) {
 			DrawSceneJoints(dl, g, camera);
 			return;
@@ -1979,7 +2062,7 @@ namespace pm
 	void Photomode::DrawLightGizmo(ImDrawList* dl, float g) const
 	{
 		PmCameraPose cp{};
-		if (!LightsEditing() || !GetShownCamera(cp)) return;
+		if (!LightsEditing() || !GetShownCamera(cp, true)) return;
 		auto banner = [&](const std::string& s) {
 			const auto  ts = ImGui::CalcTextSize(s.c_str());
 			const float x = _view.x + (_view.w - ts.x) * 0.5F, y = _view.y + 34 * g;
@@ -2408,10 +2491,12 @@ namespace pm
 		std::ifstream in(StateFile(), std::ios::binary);
 		std::string   line;
 		int savedActor = -1;
+		std::vector<std::string> tlLines;  // the Replay timeline's lines of the state being read
 		while (std::getline(in, line)) {
 			if (!line.empty() && line.back() == '\r') line.pop_back();
 			if (line.starts_with("state ")) {
 				savedActor = -1;
+				tlLines.clear();
 				_states.push_back({});
 				_states.back().name = line.substr(6);
 			} else if (_states.empty()) {
@@ -2727,6 +2812,9 @@ namespace pm
 				int idle = 0;
 				std::istringstream fields(line.substr(11));
 				if (fields >> idle) (*_states.back().actors)[savedActor].idleAnim = idle != 0;
+			} else if (line.starts_with("tl_")) {
+				tlLines.push_back(line);
+				_states.back().timeline = DecodeTimeline(tlLines);
 			} else if (line.starts_with("hide_world ")) {
 				int hw = 0;
 				std::istringstream fields(line.substr(11));
@@ -2864,6 +2952,7 @@ namespace pm
 			if (st.hidePlayer) out << std::format("hide_link {}\n", int(*st.hidePlayer));
 			if (st.dayMinutes) out << std::format("day_time {}\n", *st.dayMinutes);
 			if (st.hideWorld) out << std::format("hide_world {}\n", *st.hideWorld);
+			if (st.timeline) out << EncodeTimeline(*st.timeline);
 			if (st.lutData) {
 				if (st.lutData->empty()) out << "lut none\n";
 				else out << "lut data " << std::quoted(st.lutName) << ' ' << *st.lutData << '\n';
@@ -2908,6 +2997,13 @@ namespace pm
 		// the time of day (the user 2026-11-29: "loading a save state doesnt load the time, so if i saved at 6AM and load at noon its staying noon")
 		if (double clock = 0; hookshot::ClockSeconds(clock)) st.dayMinutes = static_cast<int>(std::fmod(clock / 60.0, 24.0 * 60.0));
 		st.hideWorld = (_hideMonsters ? 1 : 0) | (_hideNpcs ? 2 : 0) | (_hideAnimals ? 4 : 0);
+		{  // the Replay timeline, when it has keys or cuts
+			bool any = false;
+			for (const auto& c : _tl.cams) any |= !c.keys.empty();
+			for (const auto* lanes : { &_tl.zooms, &_tl.focuses })
+				for (const auto& l : *lanes) any |= !l.keys.empty();
+			if (any) st.timeline = _tl;
+		}
 		st.ambient = _rig.ambient;
 		st.bounce = _rig.bounce;
 		st.contact = _rig.contact;
@@ -3076,6 +3172,10 @@ namespace pm
 					_sceneFx.push_back(o);
 				}
 			_fxSel = _sceneFx.empty() ? -1 : 0;
+		}
+		if (st.timeline) {  // (a state saved without one leaves the timeline as it is)
+			TlStop(false);
+			_tl = *st.timeline, _tlHead = 0, _tlCam = _tlTrack = 0, _tlKey = -1;
 		}
 		if (st.hideWorld) {
 			_hideMonsters = (*st.hideWorld & 1) != 0, _hideNpcs = (*st.hideWorld & 2) != 0, _hideAnimals = (*st.hideWorld & 4) != 0;
@@ -3767,6 +3867,7 @@ namespace pm
 			rows.push_back(std::move(day));
 			choice("HOLD DAYTIME", 2, [] { return hookshot::DaytimeHeld() ? 1.0F : 0.0F; },
 				[this](float v) {
+					_holdDayPending = false;
 					if (!hookshot::SetDaytimeHeld(v > 0.5F)) Notify("Could not change Hold Daytime", true);
 				},
 				[] { return std::string(hookshot::DaytimeHeld() ? "On" : "Off"); },
@@ -3828,6 +3929,7 @@ namespace pm
 	void Photomode::UpdateDayHour()
 	{
 		if (hookshot::DaytimeHeld() && (!_cameraOn || !hookshot::CanHoldDaytime())) hookshot::SetDaytimeHeld(false);
+		if (_holdDayPending && _cameraOn && (hookshot::DaytimeHeld() || (hookshot::CanHoldDaytime() && hookshot::SetDaytimeHeld(true)))) _holdDayPending = false;
 		if (_draggingDayHour && _lwDrag < 0) {
 			_draggingDayHour = false;
 			_dayHour = -1;
@@ -3859,7 +3961,7 @@ namespace pm
 			_baseTimeScale = 1.0;
 			ApplyTimeScale(false);
 		}
-		if (hookshot::DaytimeHeld()) hookshot::SetDaytimeHeld(false);
+		_holdDayPending = _cameraOn;  // (Hold Daytime's default is On while the camera is up)
 		_timeTyping.store(false, std::memory_order_relaxed);
 		{
 			std::scoped_lock l(_timeTypeLock);
@@ -3938,7 +4040,7 @@ namespace pm
 			}
 		}
 		// a character (or Motion page) is ONE page, its headings dividing collapsible sections (same arrow toggle as Editor)
-		if ((page == "Studio" && _sceneEditing) || page == "Motion") {
+		if ((page == "Studio" && _sceneEditing) || page == "Replay") {
 			std::vector<LightRow> folded;
 			folded.reserve(all.size());
 			bool secOpen = true;
@@ -4001,11 +4103,9 @@ namespace pm
 		return rows;
 	}
 
+	// The REPLAY side window: the timeline's settings. The keys, cameras, takes and speed are on the timeline strip itself.
 	std::vector<Photomode::LightRow> Photomode::MotionRows()
 	{
-		if (_camPath.size() < 2) _camPath.resize(2);
-		if (_zoomPath.size() < 2) _zoomPath.resize(2);
-		if (_focusPath.size() < 2) _focusPath.resize(2);
 		std::vector<LightRow> rows;
 		const auto heading = [&](std::string label) {
 			LightRow row;
@@ -4014,384 +4114,105 @@ namespace pm
 			row.label = std::move(label);
 			rows.push_back(std::move(row));
 		};
-		const bool camReady = WorldLightsOn();
-		int camValid = 0, zoomValid = 0, focusValid = 0;
-		for (const auto& pt : _camPath) if (pt.valid) ++camValid;
-		for (const auto& pt : _zoomPath) if (pt.valid) ++zoomValid;
-		for (const auto& pt : _focusPath) if (pt.valid) ++focusValid;
-		const bool canPlay = (_camPathUseCam && camValid >= 2) || (_camPathUseZoom && zoomValid >= 2) || (_camPathUseFocus && focusValid >= 2);
-
-		const bool perSeg = _camPathTiming == 1;
-		constexpr float kMinSec = 0.5F, kMaxSec = 60.0F;
-		const auto addSegRow = [&](std::string label, int targetId, float* secPtr) {
+		heading("Timeline");
+		{
+			// (looked up at each call: the rows may outlive a change to the keys)
+			const auto ease = [this]() -> int* {
+				if (auto* vk = TlValueTrack(_tlTrack)) return _tlKey >= 0 && _tlKey < static_cast<int>(vk->size()) ? &(*vk)[static_cast<std::size_t>(_tlKey)].ease : nullptr;
+				if (_tlTrack < 0 || _tlTrack >= static_cast<int>(_tl.cams.size())) return nullptr;
+				auto& keys = _tl.cams[static_cast<std::size_t>(_tlTrack)].keys;
+				return _tlKey >= 0 && _tlKey < static_cast<int>(keys.size()) ? &keys[static_cast<std::size_t>(_tlKey)].ease : nullptr;
+			};
+			static const std::vector<std::string> kEases{ "Smooth", "Linear", "Hold" };
+			LightRow r;
+			r.kind = 0;
+			r.label = "SELECTED KEY";
+			r.count = 3;
+			r.wrap = true;
+			r.enabled = ease() && !_tlPlaying;
+			r.options = [] { return kEases; };
+			r.get = [ease] { auto* e = ease(); return e ? static_cast<float>(*e) : 0.0F; };
+			r.set = [ease](float v) { if (auto* e = ease()) *e = std::clamp(static_cast<int>(std::lround(v)), 0, 2); };
+			r.reset = [ease] { if (auto* e = ease()) *e = 0; };
+			r.text = [ease] { auto* e = ease(); return e ? kEases[static_cast<std::size_t>(std::clamp(*e, 0, 2))] : std::string("Click a key"); };
+			rows.push_back(std::move(r));
+		}
+		{
+			constexpr float kMin = 2.0F, kMax = 120.0F;
 			LightRow r;
 			r.kind = 1;
-			r.label = std::move(label);
-			r.enabled = !_camPathPlaying;
-			r.step = 0.5F / (kMaxSec - kMinSec);
-			r.get = [secPtr] { return std::clamp((*secPtr - kMinSec) / (kMaxSec - kMinSec), 0.0F, 1.0F); };
-			r.set = [secPtr](float v) {
-				const float sec = kMinSec + std::clamp(v, 0.0F, 1.0F) * (kMaxSec - kMinSec);
-				*secPtr = std::round(sec * 10.0F) * 0.1F;
-			};
-			r.reset = [secPtr] { *secPtr = 5.0F; };
-			r.text = [this, targetId, secPtr] {
-				if (_durTyping.load(std::memory_order_relaxed) && _durTypeTarget == targetId) {
-					std::scoped_lock l(_durTypeLock);
-					return _durTypeStr.empty() ? std::string("__ s") : _durTypeStr + "_";
-				}
-				return std::format("{:.1f} s", *secPtr);
-			};
+			r.label = "LENGTH";
+			r.enabled = !_tlPlaying;
+			r.step = 1.0F / (kMax - kMin);
+			r.get = [this] { return std::clamp((static_cast<float>(_tl.length) - kMin) / (kMax - kMin), 0.0F, 1.0F); };
+			r.set = [this](float v) { _tl.length = std::round(kMin + std::clamp(v, 0.0F, 1.0F) * (kMax - kMin)); };
+			r.reset = [this] { _tl.length = 10.0; };
+			r.text = [this] { return std::format("{:.0f} s", TlLength()); };
+			rows.push_back(std::move(r));
+		}
+		const auto check = [&](const char* label, bool* v, bool def, bool lockWhilePlaying, std::function<std::string()> text = {}) {
+			LightRow r;
+			r.kind = 10;
+			r.label = label;
+			r.enabled = !(lockWhilePlaying && _tlPlaying);
+			r.get = [v] { return *v ? 1.0F : 0.0F; };
+			r.set = [v](float x) { *v = x > 0.5F; };
+			r.reset = [v, def] { *v = def; };
+			r.text = text ? std::move(text) : [] { return std::string(); };
 			rows.push_back(std::move(r));
 		};
-
-		// ---- 1. Camera Points ----
-		heading("Camera Points");
+		check("HIDE MENUS ON PLAY", &_camPathHideUi, false, true);
+		check("RECORD VIDEO ON PLAY", &_camPathRecord, false, true, [this] { return _camPathRecord ? std::format("{} fps .mp4", _recFps) : std::string(); });
 		{
-			LightRow r;
-			r.kind = 10;
-			r.label = "USE CAMERA";
-			r.enabled = !_camPathPlaying;
-			r.get = [this] { return _camPathUseCam ? 1.0F : 0.0F; };
-			r.set = [this](float v) { _camPathUseCam = v > 0.5F; };
-			r.reset = [this] { _camPathUseCam = true; };
-			r.text = [] { return std::string(); };
-			rows.push_back(std::move(r));
-		}
-		for (int i = 0; i < static_cast<int>(_camPath.size()); ++i) {
-			const char letter = static_cast<char>('A' + i);
-			const bool isSet = _camPath[static_cast<std::size_t>(i)].valid;
-			LightRow row;
-			row.kind = 5;
-			row.label = isSet ? std::format("POINT {} (SET)", letter) : std::format("POINT {}", letter);
-			row.enabled = camReady && !_camPathPlaying;
-			row.get = [] { return 0.0F; };
-			row.set = [this, i](float) { SetCamPathPoint(i); };
-			row.text = [letter] { return std::format("Set {}", letter); };
-			row.text2 = isSet ? std::format("Go {}", letter) : std::string("-");
-			row.click2 = [this, i] {
-				if (i >= 0 && i < static_cast<int>(_camPath.size()) && _camPath[static_cast<std::size_t>(i)].valid && !_camPathPlaying)
-					JumpCamPathPoint(i);
-			};
-			rows.push_back(std::move(row));
-			if (perSeg && i + 1 < static_cast<int>(_camPath.size()))
-				addSegRow(std::format("{} -> {}", letter, static_cast<char>(letter + 1)), i, &_camPathSegSec[static_cast<std::size_t>(i)]);
-		}
-		if (_camPath.size() == 2 && _camPath[0].valid && _camPath[1].valid) {
-			LightRow sw;
-			sw.kind = 5;
-			sw.label = "DIRECTION";
-			sw.enabled = !_camPathPlaying;
-			sw.get = [] { return 0.0F; };
-			sw.set = [this](float) {
-				std::swap(_camPath[0], _camPath[1]);
-				Notify("Swapped Camera A and B");
-			};
-			sw.text = [] { return std::string("Swap A / B"); };
-			rows.push_back(std::move(sw));
-		}
-		{
-			LightRow wp;
-			wp.kind = 5;
-			wp.label = "WAYPOINTS";
-			wp.enabled = camReady && !_camPathPlaying;
-			wp.get = [] { return 0.0F; };
-			wp.set = [this](float) {
-				if (static_cast<int>(_camPath.size()) < kMaxCamPathPoints) {
-					const int idx = static_cast<int>(_camPath.size());
-					_camPath.push_back({});
-					SetCamPathPoint(idx);
-				} else {
-					Notify("Maximum 8 camera points reached");
-				}
-			};
-			wp.text = [this] { return static_cast<int>(_camPath.size()) < kMaxCamPathPoints ? std::string("+ Point") : std::string("Max 8"); };
-			wp.text2 = "Clear";
-			wp.click2 = [this] {
-				StopCameraPath(false);
-				_camPath.assign(2, {});
-				Notify("Camera points cleared");
-			};
-			rows.push_back(std::move(wp));
-		}
-
-		// ---- 2. Zoom Points (FOV / Focal Length — great for dolly zooms!) ----
-		heading("Zoom Points");
-		{
-			LightRow r;
-			r.kind = 10;
-			r.label = "USE ZOOM";
-			r.enabled = !_camPathPlaying;
-			r.get = [this] { return _camPathUseZoom ? 1.0F : 0.0F; };
-			r.set = [this](float v) { _camPathUseZoom = v > 0.5F; };
-			r.reset = [this] { _camPathUseZoom = false; };
-			r.text = [] { return std::string(); };
-			rows.push_back(std::move(r));
-		}
-		for (int i = 0; i < static_cast<int>(_zoomPath.size()); ++i) {
-			const char letter = static_cast<char>('A' + i);
-			const auto& pt = _zoomPath[static_cast<std::size_t>(i)];
-			LightRow row;
-			row.kind = 5;
-			row.label = pt.valid ? std::format("ZOOM {} ({:.0f}mm)", letter, pt.value) : std::format("ZOOM {}", letter);
-			row.enabled = camReady && !_camPathPlaying;
-			row.get = [] { return 0.0F; };
-			row.set = [this, i](float) { SetZoomPathPoint(i); };
-			row.text = [letter] { return std::format("Set {}", letter); };
-			row.text2 = pt.valid ? std::format("Go {}", letter) : std::string("-");
-			row.click2 = [this, i] {
-				if (i >= 0 && i < static_cast<int>(_zoomPath.size()) && _zoomPath[static_cast<std::size_t>(i)].valid && !_camPathPlaying)
-					JumpZoomPathPoint(i);
-			};
-			rows.push_back(std::move(row));
-			if (perSeg && i + 1 < static_cast<int>(_zoomPath.size()))
-				addSegRow(std::format("Z: {} -> {}", letter, static_cast<char>(letter + 1)), 10 + i, &_zoomPathSegSec[static_cast<std::size_t>(i)]);
-		}
-		if (_zoomPath.size() == 2 && _zoomPath[0].valid && _zoomPath[1].valid) {
-			LightRow sw;
-			sw.kind = 5;
-			sw.label = "ZOOM ORDER";
-			sw.enabled = !_camPathPlaying;
-			sw.get = [] { return 0.0F; };
-			sw.set = [this](float) {
-				std::swap(_zoomPath[0], _zoomPath[1]);
-				Notify("Swapped Zoom A and B");
-			};
-			sw.text = [] { return std::string("Swap A / B"); };
-			rows.push_back(std::move(sw));
-		}
-		{
-			LightRow zp;
-			zp.kind = 5;
-			zp.label = "ZOOM STOPS";
-			zp.enabled = camReady && !_camPathPlaying;
-			zp.get = [] { return 0.0F; };
-			zp.set = [this](float) {
-				if (static_cast<int>(_zoomPath.size()) < kMaxCamPathPoints) {
-					const int idx = static_cast<int>(_zoomPath.size());
-					_zoomPath.push_back({});
-					SetZoomPathPoint(idx);
-				} else {
-					Notify("Maximum 8 zoom points reached");
-				}
-			};
-			zp.text = [this] { return static_cast<int>(_zoomPath.size()) < kMaxCamPathPoints ? std::string("+ Point") : std::string("Max 8"); };
-			zp.text2 = "Clear";
-			zp.click2 = [this] {
-				StopCameraPath(false);
-				_zoomPath.assign(2, {});
-				_camPathUseZoom = false;
-				Notify("Zoom points cleared");
-			};
-			rows.push_back(std::move(zp));
-		}
-
-		// ---- 3. Focus Points (Rack Focus + 3D Focus Tracking) ----
-		heading("Focus Points");
-		{
-			const auto ftOpts = FocusTrackOptions();
-			LightRow r;
-			r.kind = 0;
-			r.label = "FOCUS TRACK";
-			r.count = static_cast<int>(ftOpts.size());
-			r.wrap = true;
-			r.enabled = camReady && !_camPathPlaying;
-			r.options = [this] { return FocusTrackOptions(); };
-			r.get = [this] { return static_cast<float>(FocusTrackIndex()); };
-			r.set = [this](float v) { SelectFocusTrack(static_cast<int>(std::lround(v))); };
-			r.reset = [this] { SelectFocusTrack(0); };
-			r.text = [this] {
-				const auto opts = FocusTrackOptions();
-				const int idx = std::clamp(FocusTrackIndex(), 0, std::max(0, static_cast<int>(opts.size()) - 1));
-				return opts.empty() ? std::string("Off") : opts[static_cast<std::size_t>(idx)];
-			};
-			rows.push_back(std::move(r));
-		}
-		{
-			LightRow lk;
-			lk.kind = 5;
-			lk.label = (_focusTrackMode > 0 && _focusTrackDistM > 0.0F)
-				? std::format("TRACKED ({:.1f}m)", _focusTrackDistM)
-				: std::string("LOCK TO SPOT");
-			lk.enabled = camReady && !_camPathPlaying;
-			lk.get = [] { return 0.0F; };
-			lk.set = [this](float) { LockFocusToCurrentSpot(true); };
-			lk.text = [] { return std::string("Lock Spot"); };
-			lk.text2 = _focusTrackMode > 0 ? std::string("Unlock") : std::string("-");
-			lk.click2 = [this] { if (_focusTrackMode > 0) SelectFocusTrack(0); };
-			rows.push_back(std::move(lk));
-		}
-		{
-			LightRow r;
-			r.kind = 10;
-			r.label = "USE RACK FOCUS";
-			r.enabled = !_camPathPlaying;
-			r.get = [this] { return _camPathUseFocus ? 1.0F : 0.0F; };
-			r.set = [this](float v) { _camPathUseFocus = v > 0.5F; };
-			r.reset = [this] { _camPathUseFocus = false; };
-			r.text = [] { return std::string(); };
-			rows.push_back(std::move(r));
-		}
-		for (int i = 0; i < static_cast<int>(_focusPath.size()); ++i) {
-			const char letter = static_cast<char>('A' + i);
-			const auto& pt = _focusPath[static_cast<std::size_t>(i)];
-			LightRow row;
-			row.kind = 5;
-			row.label = pt.valid
-				? (pt.value >= 100.0 ? std::format("FOCUS {} (inf)", letter) : std::format("FOCUS {} ({:.1f}m)", letter, pt.value))
-				: std::format("FOCUS {}", letter);
-			row.enabled = camReady && !_camPathPlaying;
-			row.get = [] { return 0.0F; };
-			row.set = [this, i](float) { SetFocusPathPoint(i); };
-			row.text = [letter] { return std::format("Set {}", letter); };
-			row.text2 = pt.valid ? std::format("Go {}", letter) : std::string("-");
-			row.click2 = [this, i] {
-				if (i >= 0 && i < static_cast<int>(_focusPath.size()) && _focusPath[static_cast<std::size_t>(i)].valid && !_camPathPlaying)
-					JumpFocusPathPoint(i);
-			};
-			rows.push_back(std::move(row));
-			if (perSeg && i + 1 < static_cast<int>(_focusPath.size()))
-				addSegRow(std::format("F: {} -> {}", letter, static_cast<char>(letter + 1)), 20 + i, &_focusPathSegSec[static_cast<std::size_t>(i)]);
-		}
-		if (_focusPath.size() == 2 && _focusPath[0].valid && _focusPath[1].valid) {
-			LightRow sw;
-			sw.kind = 5;
-			sw.label = "FOCUS ORDER";
-			sw.enabled = !_camPathPlaying;
-			sw.get = [] { return 0.0F; };
-			sw.set = [this](float) {
-				std::swap(_focusPath[0], _focusPath[1]);
-				Notify("Swapped Focus A and B");
-			};
-			sw.text = [] { return std::string("Swap A / B"); };
-			rows.push_back(std::move(sw));
-		}
-		{
-			LightRow fp;
-			fp.kind = 5;
-			fp.label = "FOCUS STOPS";
-			fp.enabled = camReady && !_camPathPlaying;
-			fp.get = [] { return 0.0F; };
-			fp.set = [this](float) {
-				if (static_cast<int>(_focusPath.size()) < kMaxCamPathPoints) {
-					const int idx = static_cast<int>(_focusPath.size());
-					_focusPath.push_back({});
-					SetFocusPathPoint(idx);
-				} else {
-					Notify("Maximum 8 focus points reached");
-				}
-			};
-			fp.text = [this] { return static_cast<int>(_focusPath.size()) < kMaxCamPathPoints ? std::string("+ Point") : std::string("Max 8"); };
-			fp.text2 = "Clear";
-			fp.click2 = [this] {
-				StopCameraPath(false);
-				_focusPath.assign(2, {});
-				_camPathUseFocus = false;
-				Notify("Focus points cleared");
-			};
-			rows.push_back(std::move(fp));
-		}
-
-		// ---- 4. Movement (shared timing, easing, playback & Hide UI) ----
-		heading("Movement");
-		{
-			static const std::vector<std::string> kTimings{ "Total Time", "Per Segment" };
-			LightRow r;
-			r.kind = 0;
-			r.label = "TIMING";
-			r.count = static_cast<int>(kTimings.size());
-			r.wrap = true;
-			r.enabled = !_camPathPlaying;
-			r.options = [] { return kTimings; };
-			r.get = [this] { return static_cast<float>(std::clamp(_camPathTiming, 0, 1)); };
-			r.set = [this](float v) { _camPathTiming = std::clamp(static_cast<int>(std::lround(v)), 0, 1); };
-			r.reset = [this] { _camPathTiming = 0; };
-			r.text = [this] { return kTimings[static_cast<std::size_t>(std::clamp(_camPathTiming, 0, 1))]; };
-			rows.push_back(std::move(r));
-		}
-		if (!perSeg) {
-			addSegRow("DURATION", -1, &_camPathSec);
-		}
-		{
-			static const std::vector<std::string> kEases{ "Smooth", "Linear", "Ease In", "Ease Out", "Slow Smooth" };
-			LightRow r;
-			r.kind = 0;
-			r.label = "EASING";
-			r.count = static_cast<int>(kEases.size());
-			r.wrap = true;
-			r.enabled = !_camPathPlaying;
-			r.options = [] { return kEases; };
-			r.get = [this] { return static_cast<float>(std::clamp(_camPathEase, 0, static_cast<int>(kEases.size()) - 1)); };
-			r.set = [this](float v) { _camPathEase = std::clamp(static_cast<int>(std::lround(v)), 0, static_cast<int>(kEases.size()) - 1); };
-			r.reset = [this] { _camPathEase = 0; };
-			r.text = [this] { return kEases[static_cast<std::size_t>(std::clamp(_camPathEase, 0, static_cast<int>(kEases.size()) - 1))]; };
-			rows.push_back(std::move(r));
-		}
-		{
-			static const std::vector<std::string> kModes{ "Once", "Ping-Pong", "Loop" };
-			LightRow r;
-			r.kind = 0;
-			r.label = "PLAYBACK";
-			r.count = static_cast<int>(kModes.size());
-			r.wrap = true;
-			r.enabled = !_camPathPlaying;
-			r.options = [] { return kModes; };
-			r.get = [this] { return static_cast<float>(std::clamp(_camPathMode, 0, static_cast<int>(kModes.size()) - 1)); };
-			r.set = [this](float v) { _camPathMode = std::clamp(static_cast<int>(std::lround(v)), 0, static_cast<int>(kModes.size()) - 1); };
-			r.reset = [this] { _camPathMode = 0; };
-			r.text = [this] { return kModes[static_cast<std::size_t>(std::clamp(_camPathMode, 0, static_cast<int>(kModes.size()) - 1))]; };
-			rows.push_back(std::move(r));
-		}
-		{
-			constexpr float kMaxDelay = 5.0F;
-			LightRow r;
-			r.kind = 1;
-			r.label = "START DELAY";
-			r.enabled = !_camPathPlaying;
-			r.step = 0.5F / kMaxDelay;
-			r.get = [this] { return std::clamp(_camPathDelay / kMaxDelay, 0.0F, 1.0F); };
-			r.set = [this](float v) { _camPathDelay = std::round(std::clamp(v, 0.0F, 1.0F) * kMaxDelay * 10.0F) * 0.1F; };
-			r.reset = [this] { _camPathDelay = 0.0F; };
-			r.text = [this] {
-				if (_durTyping.load(std::memory_order_relaxed) && _durTypeTarget == -2) {
-					std::scoped_lock l(_durTypeLock);
-					return _durTypeStr.empty() ? std::string("__ s") : _durTypeStr + "_";
-				}
-				return _camPathDelay <= 0.05F ? std::string("None") : std::format("{:.1f} s", _camPathDelay);
-			};
-			rows.push_back(std::move(r));
-		}
-		{
-			LightRow r;
-			r.kind = 10;
-			r.label = "HIDE UI ON PLAY";
-			r.enabled = !_camPathPlaying;
-			r.get = [this] { return _camPathHideUi ? 1.0F : 0.0F; };
-			r.set = [this](float v) { _camPathHideUi = v > 0.5F; };
-			r.reset = [this] { _camPathHideUi = true; };
-			r.text = [] { return std::string(); };
-			rows.push_back(std::move(r));
-		}
-
-		// ---- 5. Run ----
-		heading("Run");
-		{
-			const double totalSec = CamPathTotalSeconds();
 			LightRow r;
 			r.kind = 5;
-			r.label = _camPathPlaying ? "PLAYING" : "CAMERA MOVE";
-			r.enabled = _camPathPlaying || (camReady && canPlay);
+			r.label = "CLEAR TIMELINE";
+			r.enabled = !_tlPlaying;
 			r.get = [] { return 0.0F; };
 			r.set = [this](float) {
-				if (_camPathPlaying) StopCameraPath(true);
-				else StartCameraPath();
+				if (GetTickCount64() > _replayDeleteAsk + 3000) { _replayDeleteAsk = GetTickCount64(); return; }
+				_replayDeleteAsk = 0;
+				_tl = TimelineData{}, _tlHead = 0, _tlCam = _tlTrack = 0, _tlKey = -1;
+				Notify("Timeline cleared");
 			};
-			r.text = [this, canPlay, totalSec] {
-				if (_camPathPlaying) return std::format("Stop ({:.1f}s)", _camPathElapsed);
-				if (!canPlay) return std::string("Set 2+ points");
-				return std::format("Play ({:.1f}s)", totalSec);
-			};
+			r.text = [this] { return std::string(GetTickCount64() <= _replayDeleteAsk + 3000 ? "Click again to clear" : "Clear"); };
 			rows.push_back(std::move(r));
+		}
+		if (ReplayAvailable()) {
+			heading("Gameplay Takes");
+			if (_replayTakes.empty() && _replayState == 0) RefreshReplayTakes();
+			const auto st = hookshot::WorldReplayStatus();
+			if (st.state != 1 && !_replayTakes.empty() && _replaySel >= 0 && static_cast<std::size_t>(_replaySel) < _replayTakes.size()) {
+				LightRow r;  // delete the chosen take (two clicks: the first asks)
+				r.kind = 5;
+				r.label = "DELETE TAKE";
+				r.enabled = !_tlPlaying;
+				r.get = [] { return 0.0F; };
+				r.set = [this](float) {
+					if (GetTickCount64() > _replayDeleteAsk + 3000) { _replayDeleteAsk = GetTickCount64(); return; }
+					_replayDeleteAsk = 0;
+					if (_replaySel < 0 || static_cast<std::size_t>(_replaySel) >= _replayTakes.size()) return;
+					auto f = _replayTakes[static_cast<std::size_t>(_replaySel)];
+					hookshot::WorldReplayClose();  // (an open take is mapped: Windows refuses to delete it, the user 2026-12-04)
+					rec::TakeAudioOff();
+					_replayState = 0;
+					_tlUseTake = false;
+					std::error_code ec;
+					std::filesystem::remove(f, ec);
+					auto w = f;
+					for (const auto* ext : { L".wav", L".emits", L".map" }) w.replace_extension(ext), std::filesystem::remove(w, ec);
+					if (std::filesystem::exists(f, ec)) { log::Info("replay: take NOT deleted '{}' ({})", f.string(), ec.message()); Notify("That take could not be deleted", true); return; }
+					log::Info("replay: take deleted '{}'", f.string());
+					Notify("Take deleted");
+					RefreshReplayTakes();
+				};
+				r.text = [this] {
+					if (GetTickCount64() <= _replayDeleteAsk + 3000) return std::string("Click again to delete");
+					const auto u = _replayTakes[static_cast<std::size_t>(std::clamp(_replaySel, 0, static_cast<int>(_replayTakes.size()) - 1))].stem().u8string();
+					return "Delete " + std::string(u.begin(), u.end());
+				};
+				rows.push_back(std::move(r));
+			}
 		}
 		return rows;
 	}
@@ -4400,7 +4221,7 @@ namespace pm
 	{
 		if (ActiveTabName() == "Editor") return EditorRows();
 		if (ActiveTabName() == "Time / Weather") return TimeWeatherRows();
-		if (ActiveTabName() == "Motion") return MotionRows();
+		if (ActiveTabName() == "Replay") return MotionRows();
 		if (ActiveTabName() != "Studio") return LightRows();
 		auto* actor = _sceneActorSel >= 0 && static_cast<std::size_t>(_sceneActorSel) < _sceneActors.size()
 			? &_sceneActors[_sceneActorSel] : nullptr;
@@ -4742,6 +4563,7 @@ namespace pm
 				"Npc_Goron_Darunia_Adult", "Dm_Npc_Gerudo_Ganondorf"
 			};
 			const auto addEntry = [&](int i) {
+				if (catalog[i].replayOnly) return;
 				if (items ? (_sceneAlphaFilter > 0 && hookshot::ItemGroup(catalog[i].pack) != _sceneAlphaFilter) : !matchesAlpha(catalog[i].label)) return;
 			if (catalog[i].category == hookshot::SceneCategory::Monster) {
 				const std::string_view pack = catalog[i].pack;
@@ -5187,7 +5009,7 @@ namespace pm
 	int Photomode::SideKind() const
 	{
 		const auto name = ActiveTabName();
-		return name == "Editor" ? 1 : name == "Studio" ? 2 : name == "Time / Weather" ? 3 : name == "Motion" ? 4 : 0;
+		return name == "Editor" ? 1 : name == "Studio" ? 2 : name == "Time / Weather" ? 3 : name == "Replay" ? 4 : 0;
 	}
 
 	void Photomode::DrawLightWindow(ImDrawList* dl, float w, float h)
@@ -5195,7 +5017,7 @@ namespace pm
 		const bool editor = ActiveTabName() == "Editor";
 		const bool studio = ActiveTabName() == "Studio";
 		const bool timeWeather = ActiveTabName() == "Time / Weather";
-		const bool motion = ActiveTabName() == "Motion";
+		const bool motion = ActiveTabName() == "Replay";
 		const float g = Gui();
 		auto        rows = SidePanelRows();
 		if (rows.empty()) return;
@@ -5297,7 +5119,7 @@ namespace pm
 			dl->AddCircle({ x0 + 14 * g, tY + big * 0.42F }, 4.5F * g, kAccent, 0, 1.5F * g);
 			dl->AddLine({ x0 + 12 * g, tY + big * 0.42F + 6 * g }, { x0 + 16 * g, tY + big * 0.42F + 6 * g }, kAccent, 1.5F * g);
 		}
-		std::string title = editor ? "EDITOR" : studio ? (_sceneEditing ? "CHARACTER" : "STUDIO") : timeWeather ? "TIME / WEATHER" : motion ? "CAMERA MOTION" : "LIGHTING";
+		std::string title = editor ? "EDITOR" : studio ? (_sceneEditing ? "CHARACTER" : "STUDIO") : timeWeather ? "TIME / WEATHER" : motion ? "REPLAY" : "LIGHTING";
 		if (studio && _sceneEditing && _sceneActorSel >= 0 && _sceneActorSel < static_cast<int>(_sceneActors.size()))
 			title = hookshot::SceneActorLabel(_sceneActors[_sceneActorSel]);
 		const std::string back = "< CAMERA";
@@ -5589,7 +5411,7 @@ namespace pm
 		}
 		else if (motion) {
 			dl->AddRectFilled({ x0, y1 }, { x1, y1 + 17 * g }, kWinBg);
-			text("Click time number to type   Esc / Space: stop", x0 + 10 * g, y1 + 3 * g, kLabel);
+			text("Space: play / pause   right-click a key: delete", x0 + 10 * g, y1 + 3 * g, kLabel);
 		}
 		else if (timeWeather) {}  // (the light hints below showed under Time / Weather too: the user 2026-11-27)
 		else if (!WorldLightsOn()) text("Lights need the game's camera (adapter)", x0 + 10 * g, y1 + 4 * g, IM_COL32(242, 92, 92, 255));
@@ -5837,7 +5659,7 @@ namespace pm
 					Notify("Type hour (0-23) and press Enter (Esc to cancel)");
 					return true;
 				}
-				if (ActiveTabName() == "Motion" && mx < rr[4] - 4 * Gui()) {
+				if (ActiveTabName() == "Replay" && mx < rr[4] - 4 * Gui()) {
 					int target = -99;
 					if (r.label == "DURATION") target = -1;
 					else if (r.label == "START DELAY") target = -2;

@@ -22,10 +22,12 @@
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
+#include <unordered_set>
 #include <initializer_list>
 #include <optional>
 #include <string>
 #include <thread>
+#include <map>
 #include <mutex>
 #include <vector>
 
@@ -867,8 +869,10 @@ namespace pm::hookshot
 		}
 
 		// ---- the adapter ----------------------------------------------------------------------------------------------
+		void HoldDaytimeTick();  // (Hold Daytime on Longshot 4.0, defined further down)
 		void OnPresent()
 		{
+			HoldDaytimeTick();
 			if (g_monsterInWorld.load(std::memory_order_relaxed)) g_monsterSeen = GetTickCount64();  // the hold stays on while one is in the world
 			static LARGE_INTEGER freq{}, last{};
 			LARGE_INTEGER        now;
@@ -1023,7 +1027,7 @@ namespace pm::hookshot
 		auto name = std::filesystem::path(path).filename().wstring();
 		std::transform(name.begin(), name.end(), name.begin(), ::towlower);
 		// Longshot is a newer recompilation of the same game build (same image at 0x80000000, same guest addresses)
-		const bool longshot = name == L"longshot.exe";
+		const bool longshot = name == L"longshot.exe" || name == L"longshot-game.exe";  // (4.0: longshot-game.exe)
 		if (name != L"hookshot.exe" && !longshot) return nullptr;
 		g_longshot = longshot;
 		g_is = true;
@@ -1205,6 +1209,7 @@ namespace pm::hookshot
 			return trusted;
 		}
 
+		std::uint8_t* ModuleSymbol(HMODULE m, const char* a_name, bool a_prefix);  // (defined further down)
 		volatile LONG* DayActionSlot()
 		{
 			if (!g_longshot) return nullptr;
@@ -1214,6 +1219,19 @@ namespace pm::hookshot
 				// v3.1.1 had them at +0x4f7 / +0x1cde / +0x240b, v3.2.0 at +0x53d / +0x1d0d / +0x2466 (lea ebx, [rdi-100] became
 				// add ebx, -100, and a xor edi, edi now follows the xchg).
 				const auto* image = reinterpret_cast<const std::uint8_t*>(GetModuleHandleW(nullptr));
+				// Longshot 4.0: the exchange moved into the Rust game side. game_live_cheat(id) is `mov [rip+x], ecx; ret`, the
+				// main thread's phase xchg's that int and hands it to longshot_game::cheats::run, whose decoder
+				// (sysmod_cheats::command::run) still takes 100..123 as "set the hour" (lea ebx, [rdx-100]; cmp ebx, 24).
+				if (auto* live = ModuleSymbol(GetModuleHandleW(nullptr), "game_live_cheat", false); live && live[0] == 0x89 && live[1] == 0x0d && live[6] == 0xc3) {
+					std::int32_t disp = 0;
+					std::memcpy(&disp, live + 2, 4);
+					auto* action = live + 6 + disp;
+					MEMORY_BASIC_INFORMATION region{};
+					if (!VirtualQuery(action, &region, sizeof region) || region.AllocationBase != image || region.State != MEM_COMMIT ||
+						!(region.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) || (region.Protect & PAGE_GUARD)) return nullptr;
+					log::Info("Longshot 4: day hour requests go through game_live_cheat's slot");
+					return reinterpret_cast<volatile LONG*>(action);
+				}
 				const std::size_t lift = HostRva("hos_oot_lift_player", 0x205f5630);
 				constexpr int any = 0x100;
 				const std::size_t exchange = FindHostCode(image, lift, 0x1000, { 0x31, 0xdb, 0x87, 0x1d, any, any, any, any });
@@ -1239,10 +1257,22 @@ namespace pm::hookshot
 		return ClockSeconds(seconds);
 	}
 
+	namespace
+	{
+		std::atomic<std::int32_t> g_holdWriteSecs{ -1 };  // (Hold Daytime on Longshot 4.0: see HoldDaytimeTick)
+		volatile char* DayIncrementOpcode();
+		bool HoldByWriting();
+	}
+
 	bool RequestDayHour(int hour)
 	{
 		if (hour < 0 || hour >= 24 || !CanSetDayHour()) return false;
+		// Longshot 4.0 takes the request (the cheat decoder reads 100 + hour) but the clock did not move in the lab (runs b3,
+		// 2026-12-06: asked for 21:00 and 13:00, the clock stayed at 16:30 / 16:45). There the clock is written directly, as a
+		// typed time is.
+		if (!DayIncrementOpcode() && HoldByWriting()) return RequestDayTime(hour, 0);
 		if (InterlockedCompareExchange(DayActionSlot(), 100 + hour, 0) != 0) return false;
+		if (g_holdWriteSecs.load() >= 0) g_holdWriteSecs = hour * 3600;  // (held: the new hour is the one held)
 		AllowFrozenUpdates(750);
 		return true;
 	}
@@ -1256,6 +1286,7 @@ namespace pm::hookshot
 		const std::uint32_t secs = static_cast<std::uint32_t>(hour * 3600 + minute * 60);
 		// Write exact HH:MM directly into Longshot's active world clock block (and shadow block)
 		Wr(clock + ((flags & 0x200) ? 0x58ULL : 0x28ULL), secs);
+		if (g_holdWriteSecs.load() >= 0) g_holdWriteSecs = static_cast<std::int32_t>(secs);
 		AllowFrozenUpdates(250);
 		return true;
 	}
@@ -1278,13 +1309,30 @@ namespace pm::hookshot
 			}();
 			return opcode;
 		}
+		// Longshot 4.0's rebuilt clock code no longer has 3.x's ADD to patch. There the hold writes the held seconds back into
+		// the world clock every present instead (as typing a time does); the clock may tick for a frame in between.
+		bool HoldByWriting() { return !DayIncrementOpcode() && DayActionSlot() && g_longshot; }
+	}
+	namespace
+	{
+		void HoldDaytimeTick()
+		{
+			const auto secs = g_holdWriteSecs.load(std::memory_order_relaxed);
+			if (secs < 0 || !g_base) return;
+			const auto clock = WorldClock();
+			if (!clock || clock >= kGuestSize - 0x60 || Rd<std::uint64_t>(clock) != 0x84c12af0 || (Rd<std::uint32_t>(clock + 8) & 0x200)) {
+				g_holdWriteSecs = -1, g_daytimeHeld = false;  // (left normal gameplay: let go)
+				return;
+			}
+			if (Rd<std::uint32_t>(clock + 0x28) != static_cast<std::uint32_t>(secs)) Wr(clock + 0x28ULL, static_cast<std::uint32_t>(secs));
+		}
 	}
 
 	bool CanHoldDaytime()
 	{
 		const auto clock = WorldClock();
 		return clock && Rd<std::uint64_t>(clock) == 0x84c12af0 &&
-		       !(Rd<std::uint32_t>(clock + 8) & 0x200) && DayIncrementOpcode();
+		       !(Rd<std::uint32_t>(clock + 8) & 0x200) && (DayIncrementOpcode() || HoldByWriting());
 	}
 
 	bool DaytimeHeld() { return g_daytimeHeld; }
@@ -1293,6 +1341,13 @@ namespace pm::hookshot
 	{
 		if (hold == g_daytimeHeld) return true;
 		if (hold && !CanHoldDaytime()) return false;
+		if (!DayIncrementOpcode() && HoldByWriting()) {
+			double s = 0;
+			if (hold && !ClockSeconds(s)) return false;
+			g_holdWriteSecs = hold ? static_cast<std::int32_t>(s) : -1;
+			g_daytimeHeld = hold;
+			return true;
+		}
 		auto* opcode = DayIncrementOpcode();
 		if (!opcode) return false;
 		auto* address = const_cast<char*>(opcode);
@@ -2268,6 +2323,23 @@ namespace pm::hookshot
 			const bool ours = std::ranges::find(g_sceneRequests, skel, &SceneRequest::skeleton) != g_sceneRequests.end();
 			ReleaseSRWLockShared(&g_sceneLock);
 			return ours;
+		}
+		std::unordered_set<GuestAddress> StandInActors()  // the actors of the replay's stand-ins (items have no slot skeleton)
+		{
+			std::unordered_set<GuestAddress> out;
+			AcquireSRWLockShared(&g_sceneLock);
+			for (const auto& r : g_sceneRequests)
+				if (r.applied.id && r.applied.replayStandIn && r.actorSeen) out.insert(r.actorSeen);
+			ReleaseSRWLockShared(&g_sceneLock);
+			return out;
+		}
+		bool IsReplayStandIn(GuestAddress skel)  // a stand-in the world replay spawned for a recorded character
+		{
+			if (!TryAcquireSRWLockShared(&g_sceneLock)) return false;
+			const auto it = std::ranges::find(g_sceneRequests, skel, &SceneRequest::skeleton);
+			const bool si = it != g_sceneRequests.end() && it->applied.replayStandIn;
+			ReleaseSRWLockShared(&g_sceneLock);
+			return si;
 		}
 		std::size_t g_requestedActorCount = 0;
 		std::array<std::atomic<float>, 3> g_sceneCameraPosition{};
@@ -4202,9 +4274,12 @@ namespace pm::hookshot
 					if (!anyTarget) continue;
 					const auto target = std::ranges::find_if(kHandTargets, [&](const HandTarget& t) { return t.pose == poseKey && t.hand == hand; });
 					if (target == std::end(kHandTargets)) continue;
-					// the user's own turns of this arm win: the arm is left as they set it
+					// the user's own turns of the upper arm or elbow win: the arm is left as they set it. A wrist edit keeps the fit
+					// (turning the wrist doesn't move where it sits; with the wrist in this list the first wrist slider click made the
+					// whole arm jump off its target to the raw pose angles: the user 2026-12-06, Nabooru with a sword on her shoulder)
 					const auto& userJoints = slot->applied.joints;
-					if (std::ranges::any_of(std::array{ 5, 6, 7 }, [&](int j) { return userJoints[static_cast<std::size_t>(j + (hand == 0 ? 0 : 3))] != SceneJointEdit{}; })) continue;
+					if (std::ranges::any_of(std::array{ 5, 6 }, [&](int j) { return userJoints[static_cast<std::size_t>(j + (hand == 0 ? 0 : 3))] != SceneJointEdit{}; })) continue;
+					if (userJoints[static_cast<std::size_t>(hand == 0 ? 7 : 10)].translation != std::array<float, 3>{}) continue;  // (a moved wrist is left where it was moved)
 					if (static_cast<unsigned>(a1) < first || static_cast<unsigned>(a1) >= last || static_cast<unsigned>(a2) < first || static_cast<unsigned>(a2) >= last) continue;
 					V3 off = target->offset;
 					if (isNabooru) {
@@ -4643,11 +4718,1557 @@ namespace pm::hookshot
 			}
 		}
 
+		std::string ModelName(GuestAddress m);
+		// ---- World replay (Motion > Replay, 2026-12-04) -----------------------------------------------------------------
+		// A take = every skeleton the game solves, as timed samples: the world matrices of all its joints (what the game draws
+		// from), its model's world matrix (+0x40, absolute metres: culling) and the model's floating origin (+0x2D0: the joint
+		// matrices are relative to it, and it moves in 10 m steps in Hyrule Field). Samples go straight to a file while the
+		// take records (only a little stays in memory), and the file is mapped to play it.
+		// Playing: each live skeleton the game solves is matched to a recorded one (the same skeleton, else the same model
+		// with the same joint count, nearest), and right after the game's own solve its world matrices are overwritten with
+		// the recorded ones at the replay time, moved from the recorded floating origin to today's: the game draws the
+		// recording. Live characters with nothing recorded, or outside their recorded lifetime, are folded away (every joint
+		// matrix 0). Proven in the lab 2026-12-03 (runs wr5, wr9: an idle Link drawn slashing and running as recorded).
+		struct WrTrack
+		{
+			GuestAddress               skel = 0, model = 0;
+			std::string                name, actor;  // model pack ("Enemy_Peahat"), actor pack when known
+			std::uint32_t              count = 0;
+			float                      lastSeen = 0;  // last solve seen (an unchanged sample is not stored again)
+			std::vector<float>         t;             // sample times, seconds from the take's start
+			std::vector<std::uint64_t> at;            // where each sample's floats are in the file
+			std::vector<float>         last;          // recording: the sample stored last
+			bool                       skipped = false;  // recording: unchanged solves since the last stored sample
+			std::array<float, 3>       off0{ NAN, NAN, NAN };  // the first floating origin known (for samples taken before the model was)
+			// where its actor stood and faced, sampled 20 times a second whether the game animated it or not (the game only solves the
+			// skeletons its camera sees: a character off screen during the take has no joints recorded then, only this path)
+			std::vector<float>                pt;  // times
+			std::vector<std::array<float, 4>> pp;  // absolute x y z (game axes) and yaw (radians, atan2 of the actor's +816 / +840)
+			// playing: when it is there in the take (set by WrLife when a take is loaded): from its first placed pose or path sample
+			// to its last, or to its death (the game keeps a killed enemy's actor standing where it fell for a few seconds: its path
+			// went on, and the replay drew it there, the user 2026-12-04 "when the monsters died they just remained in place")
+			float                             begin = 0, end = 0;
+			float                             died = -1;  // its death in the take (Death_Disappear / Death_Start), < 0: none
+			// playing (set by WrFindLoops when a take is loaded): a stretch of its own recorded joints that repeats cleanly, one while
+			// it walks and one while it stands, played where the game did not animate it in the take (off its camera); a, b = sample
+			// indices (b > a), speed = metres a second over the stretch. pd = its path's distance walked up to each path sample.
+			struct Loop { std::size_t a = 0, b = 0; float speed = 0; };
+			Loop                              loopMove, loopStill;
+			std::vector<float>                pd;
+			[[nodiscard]] std::uint32_t Floats() const { return count * 16 + 16; }  // joints, then 13 model matrix + 3 origin
+		};
+		struct WrBound { int track = -1; GuestAddress model = 0, actor = 0; };
+		SRWLOCK                                    g_wrLock = SRWLOCK_INIT;  // guards everything below
+		std::vector<WrTrack>                       g_wrTracks;
+		std::unordered_map<GuestAddress, int>      g_wrRecIndex;  // recording: live skeleton -> track
+		std::unordered_map<GuestAddress, WrBound>  g_wrBind;
+		std::string g_wrWatch;                       // lab: hk wr watch <prefix> <presents> logs the bound live skeleton each present
+		std::atomic<int> g_wrWatchLeft{ 0 };
+		std::atomic<bool> g_wrMoveActors{ false };     // playing (off: no measured gain in the market, lab wr93): a character drawn from its path only has its live actor put on the path (hk wr moveactors 0|1)
+		std::atomic<int> g_wrForceVis{ 0 };            // lab: hk wr forcevis <0|1|2|3> (1 actor+0x2c = 4, 2 clear bit 0x80 at actor+0x31, 3 both)
+		std::atomic<bool> g_wrSphere{ true };        // playing: the culling sphere follows the drawn place (hk wr sphere 0|1)
+		std::atomic<bool> g_wrDriveItems{ true };      // playing: live skeleton -> track (-1 = folded away)
+		std::atomic<int>                           g_wrState{ 0 };   // 0 off, 1 recording, 2 playing
+		std::atomic<double>                        g_wrPlayT{ 0 };   // playing: the take's time drawn
+		double                                     g_wrT0 = 0;       // recording: when it started
+		float                                      g_wrDuration = 0;
+		std::filesystem::path                      g_wrPath;
+		HANDLE                                     g_wrFile = INVALID_HANDLE_VALUE;  // recording
+		std::vector<std::uint8_t>                  g_wrBuf;          // recording: appended, not written yet
+		std::uint64_t                              g_wrSize = 0;     // recording: bytes in the file + buffer
+		bool                                       g_wrFull = false;
+		HANDLE                                     g_wrMapFile = INVALID_HANDLE_VALUE, g_wrMap = nullptr;  // playing
+		const std::uint8_t*                        g_wrView = nullptr;
+		std::uint64_t                              g_wrViewSize = 0;
+		std::atomic<std::uint64_t>                 g_wrWrites{ 0 }, g_wrSolves{ 0 }, g_wrFolds{ 0 }, g_wrPathWrites{ 0 };
+		std::atomic<int>                           g_wrBoundCount{ 0 }, g_wrFoldCount{ 0 };
+		std::atomic<bool>                          g_wrFoldUnbound{ true };  // hk wr fold 0: leave live characters with no recording alone
+		std::atomic<bool>                          g_wrItemModel{ true };  // hk wr itemmodel 0|1: held items get their recorded model matrix
+		std::atomic<bool>                          g_wrWriteModel{ false };  // hk wr model 1: also write the model matrices (OFF: +0x40 starts 8 bytes before the matrix, and writing it into another model crashed the game, lab run wr16; the game derives it from the root joint anyway)
+		constexpr std::uint64_t                    kWrMaxBytes = std::uint64_t(24) << 30;  // ESTIMATE: a take stops at 24 GB of file (about an hour)
+		constexpr std::uint32_t                    kWrMagic = 0x52574D50;  // "PMWR"
+		constexpr std::uint32_t                    kWrVersion = 2;  // 2: + the actors' paths (version 1 takes still load)
+		// skeleton -> its model: the model is a little below its skeleton in memory (seen 0xae8..0x14a78 below in 49 of 49,
+		// lab wf1), so the 128 KB below it are searched for the model class whose +248 is this skeleton
+		std::mutex                                     g_wrModelMutex;
+		std::unordered_map<GuestAddress, GuestAddress> g_wrModelOf;  // also filled by the background scan (playing)
+		std::unordered_map<GuestAddress, std::string>  g_wrActorOf;  // model -> its actor's pack (characters' actors: 0x84b45e18), from the scan
+		std::unordered_map<GuestAddress, GuestAddress> g_wrActorAt;  // model -> its actor (the same scan)
+		// held items (the sword in Link's hand) are placed by the game's ModelBind, never by a hooked joint solve: the bind object
+		// (the child actor's components +0x18, Longshot mod-api attach.rs) -> the child's model, so the bind calc can be recorded
+		std::unordered_map<GuestAddress, GuestAddress> g_wrBindModel;
+		std::atomic<bool>                              g_wrBindItems{ true };  // test: hk wr binditems 0|1
+		std::atomic<bool>                              g_wrScanBusy{ false };
+		std::atomic<int>                               g_wrScanGen{ 0 };  // scans finished
+		std::atomic<ULONGLONG>                         g_wrScanAt{ 0 };
+		// playing: when each live skeleton was last solved (the game animates only what it shows: pooled bombs and arrows waiting out
+		// of sight are never solved, so a recorded bomb drawn by one of them stayed invisible, the user 2026-12-04)
+		std::mutex                                     g_wrSolvedMutex;
+		std::unordered_map<GuestAddress, ULONGLONG>    g_wrSolvedAt;
+		// loot (a rupee or heart an enemy drops) is never animated, so never recorded by a solve: its actor's place gives its
+		// lifetime, and live loot outside that lifetime is hidden while a take plays (the user 2026-12-04: "if i kill an enemy and it
+		// drops a rupee that rupee stays in the entire scene")
+		// (not a Heart Piece: it is placed, not dropped, and a stand-in is a real pickup Link could collect in a replay, lab wr112)
+		bool WrIsLoot(const std::string& n) { return (n.starts_with("Obj_Rupee") || n.starts_with("Obj_Heart")) && !n.starts_with("Obj_Heart_Piece") && !n.starts_with("Obj_HeartPiece"); }
+		std::mutex                                     g_wrLootMutex;
+		std::unordered_set<GuestAddress>               g_wrLootHide;  // models to hide now (written by the matcher)
+		std::vector<GuestAddress>                      g_wrGearFold;  // of those, the live game's own held things (sword, bomb, arrow): folded every frame
+		// The live Link's own sword is placed in world space by the game (ModelBind calc, or the skeleton update while he is off the
+		// game's camera), so the hide offset does not move it, and the fold after the bind calc alone missed every frame that calc
+		// did not run: it stood in the grass at the live Link's spot while the replayed Link walked off (the user 2026-12-07, same
+		// session as the recording). Folded from every solve and every present: every joint shrunk to 1/10000 at its root.
+		void WrFoldGear()
+		{
+			std::vector<GuestAddress> gear;
+			{
+				std::unique_lock l(g_wrLootMutex, std::try_to_lock);
+				if (!l.owns_lock() || g_wrGearFold.empty()) return;
+				gear = g_wrGearFold;
+			}
+			for (const auto hm : gear) {
+				if (Rd<GuestAddress>(hm) != 0x84c28cc8) continue;
+				const auto skel = Rd<GuestAddress>(hm + 248);
+				const auto world = skel ? Rd<GuestAddress>(skel + 32) : 0;
+				const std::uint32_t count = skel ? Rd<std::uint16_t>(skel + 0x48) : 0;
+				std::array<float, 3> root{};
+				if (!world || !count || count > 64 || !SafeCopy(root.data(), g_base + world + 48, 12)) continue;
+				std::array<float, 16> o{};
+				o[0] = o[5] = o[10] = 1e-4F, o[15] = 1.0F;
+				o[12] = root[0], o[13] = root[1], o[14] = root[2];
+				for (std::uint32_t j = 0; j < count; ++j) SafeCopy(g_base + world + 64ULL * j, o.data(), 64);
+			}
+		}
+		struct WrLootHidden { GuestAddress model = 0; std::uint16_t flags = 0; std::array<float, 3> offset{}; };
+		std::vector<WrLootHidden>                      g_wrLootHidden;  // hidden, with what to put back (game thread)
+		void ApplyReplayLootHide()  // from Link's update, as Hide Monsters
+		{
+			constexpr std::uint16_t kUseOffset = 0x100;
+			std::unique_lock l(g_wrLootMutex, std::try_to_lock);
+			if (!l.owns_lock() || (g_wrLootHide.empty() && g_wrLootHidden.empty())) return;
+			for (const auto m : g_wrLootHide) {
+				if (Rd<GuestAddress>(m) != 0x84c28cc8 || std::ranges::find(g_wrLootHidden, m, &WrLootHidden::model) != g_wrLootHidden.end()) continue;
+				const auto flags = Rd<std::uint16_t>(m + 764);
+				g_wrLootHidden.push_back({ m, flags, Rd<std::array<float, 3>>(m + 720) });
+				static int logged = 0;
+				if (logged < 6) ++logged, log::Info("world replay: loot model 0x{:x} hidden (not there at this point of the take)", m);
+			}
+			for (auto it = g_wrLootHidden.begin(); it != g_wrLootHidden.end();) {
+				const auto m = it->model;
+				if (Rd<GuestAddress>(m) != 0x84c28cc8) { it = g_wrLootHidden.erase(it); continue; }  // (freed)
+				if (g_wrLootHide.contains(m)) {
+					Wr(m + 720, std::array{ it->offset[0], it->offset[1] - 600.0F, it->offset[2] });
+					Wr(m + 764, static_cast<std::uint16_t>(Rd<std::uint16_t>(m + 764) | kUseOffset));
+					++it;
+				} else {
+					Wr(m + 720, it->offset);
+					if (!(it->flags & kUseOffset)) Wr(m + 764, static_cast<std::uint16_t>(Rd<std::uint16_t>(m + 764) & ~kUseOffset));
+					it = g_wrLootHidden.erase(it);
+				}
+			}
+		}
+		// enemies, thrown / dropped things and loot: drawn by their own recorded skeleton or by our stand-ins only (the game's own
+		// copies come and go with its AI and pools; matching them made the stand-ins be removed and spawned again over and over, lab wr62)
+		void WrWriteItemModel(GuestAddress model, const float* m12);  // (defined further down)
+		bool WrStandInOnly(const std::string& n) { return n.starts_with("Enemy_") || n.starts_with("Obj_") || n.starts_with("Weapon_Sword") || n.find("Arrow") != std::string::npos; }
+		// thrown / held things: always drawn by our own stand-in, also in the session that recorded them. Matched to their own recorded
+		// skeleton there, the bomb went to the one waiting unseen in the game's bomb pool and the sword to the live Link's sheathed one:
+		// both invisible in a same-session replay (the user 2026-12-06). A new session always used stand-ins, which showed.
+		// (monsters too: a larva killed in the take kept its dead skeleton, which the replay took, so it never showed, the user 2026-12-06.
+		// Same rule as a new session, where every monster is a stand-in)
+		bool WrNeverLive(const std::string& n) { return n.starts_with("Enemy_") || n.starts_with("Obj_") || n.starts_with("Weapon_Sword") || n.find("Arrow") != std::string::npos; }
+		bool WrIsItem(const std::string& n) { return n.starts_with("Obj_") || n.starts_with("Item_") || n.starts_with("Weapon_") || n.find("Arrow") != std::string::npos; }
+		std::atomic<ULONGLONG> g_wrLastSolveTick{ 0 };
+		// is the game drawing this skeleton now? A dead or pooled monster the game keeps but no longer solves is not (the user
+		// 2026-12-04: such skeletons took the match, so monsters vanished after scrubbing back). With time frozen nothing is
+		// solved: then every skeleton counts.
+		bool WrSolvedLately(GuestAddress skel, ULONGLONG now);
+		bool WrDrawnNow(GuestAddress skel, ULONGLONG now) { return now - g_wrLastSolveTick.load(std::memory_order_relaxed) > 1000 || WrSolvedLately(skel, now); }
+		bool WrSolvedLately(GuestAddress skel, ULONGLONG now)
+		{
+			std::scoped_lock l(g_wrSolvedMutex);
+			const auto it = g_wrSolvedAt.find(skel);
+			return it != g_wrSolvedAt.end() && now - it->second < 2000;
+		}
+		GuestAddress WrFindModel(GuestAddress skeleton)
+		{
+			{
+				std::scoped_lock l(g_wrModelMutex);
+				if (const auto it = g_wrModelOf.find(skeleton); it != g_wrModelOf.end()) return it->second;
+			}
+			constexpr std::uint64_t kSpan = 0x20000;
+			thread_local std::vector<std::uint64_t> buf(kSpan / 8);
+			const GuestAddress from = (skeleton > kSpan ? skeleton - kSpan : 0) & ~7ULL;
+			if (!SafeCopy(buf.data(), g_base + from, kSpan)) return 0;
+			for (std::size_t k = buf.size(); k-- > 0;) {
+				if (buf[k] != 0x84c28cc8) continue;  // (the model class; kWorldModelClass is declared further down)
+				const GuestAddress m = from + k * 8;
+				if (Rd<GuestAddress>(m + 248) != skeleton) continue;
+				std::scoped_lock l(g_wrModelMutex);
+				g_wrModelOf[skeleton] = m;
+				return m;
+			}
+			return 0;
+		}
+		void WrScanModels()
+		{
+			SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+			const auto t0 = GetTickCount64();
+			std::unordered_map<GuestAddress, GuestAddress> found;
+			std::unordered_map<GuestAddress, std::string> packs;
+			std::unordered_map<GuestAddress, GuestAddress> actors;
+			std::unordered_map<GuestAddress, GuestAddress> binds;
+			std::vector<std::uint64_t> buf(8192);
+			int chunks = 0;
+			for (std::uint64_t at = 0x1000000000ULL; at < kGuestSize;) {
+				MEMORY_BASIC_INFORMATION mbi{};
+				if (!VirtualQuery(g_base + at, &mbi, sizeof(mbi))) break;
+				const auto regionEnd = static_cast<std::uint64_t>(static_cast<std::uint8_t*>(mbi.BaseAddress) + mbi.RegionSize - g_base);
+				if (mbi.State == MEM_COMMIT && !(mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+					for (std::uint64_t p = at & ~0xFFFFULL; p < regionEnd; p += 65536) {
+						const std::size_t len = static_cast<std::size_t>(std::min<std::uint64_t>(65536, regionEnd - p));
+						if (p < at || !SafeCopy(buf.data(), g_base + p, len)) continue;
+						if (++chunks % 512 == 0) SwitchToThread();  // (Sleep(1) every 2 MB waited on the 15 ms timer: 5.7 s a scan, lab run wr17)
+						for (std::size_t k = 0; k < len / 8; ++k) {
+							if (buf[k] == 0x84b45e18) {  // a character's actor: its first model and its pack name (+0x20)
+								const auto actor = p + k * 8ULL;
+								const auto comps = Rd<GuestAddress>(actor + 624);
+								const auto mc = comps ? Rd<GuestAddress>(comps + 8) : 0;
+								const auto ms = mc ? Rd<GuestAddress>(mc + 24) : 0;
+								const auto ml = ms ? Rd<GuestAddress>(ms + 40) : 0;
+								const auto w0 = ml ? Rd<GuestAddress>(ml) : 0;
+								const auto m0 = w0 ? Rd<GuestAddress>(w0) : 0;
+								const auto name = Rd<GuestAddress>(actor + 0x20);
+								if (m0 && name && Rd<GuestAddress>(m0) == 0x84c28cc8) {
+									const auto raw = Rd<std::array<char, 64>>(name);
+									const std::size_t n = strnlen(raw.data(), raw.size());
+									if (n > 4 && n < raw.size() && std::all_of(raw.data(), raw.data() + n, [](char ch) { return ch > 0x20 && ch < 0x7f; })) packs[m0].assign(raw.data(), n), actors[m0] = actor;
+									if (const auto bind = Rd<GuestAddress>(comps + 0x18)) binds[bind] = m0;
+								}
+								continue;
+							}
+							if (buf[k] != 0x84c28cc8) continue;
+							const auto m = p + k * 8ULL;
+							if (const auto skel = Rd<GuestAddress>(m + 248)) found[skel] = m;
+						}
+					}
+				at = regionEnd > at ? regionEnd : at + 65536;
+			}
+			{
+				std::scoped_lock l(g_wrModelMutex);
+				for (const auto& [skel, m] : found) g_wrModelOf[skel] = m;  // (a skeleton's model found by the recorder stays)
+				for (auto it = g_wrModelOf.begin(); it != g_wrModelOf.end();)
+					it = found.contains(it->first) ? std::next(it) : g_wrModelOf.erase(it);
+				for (auto& [m, pack] : packs) g_wrActorOf[m] = std::move(pack);
+				g_wrActorAt = std::move(actors);
+				g_wrBindModel = std::move(binds);
+			}
+			if (g_wrScanGen.load() < 3) log::Info("world replay: scan of today's models: {} skeletons, {} actors, {} ms", found.size(), packs.size(), GetTickCount64() - t0);
+			++g_wrScanGen;
+			g_wrScanBusy = false;
+		}
+		void WrMaybeScan(ULONGLONG every)
+		{
+			const auto now = GetTickCount64();
+			if (now < g_wrScanAt.load() || g_wrScanBusy.exchange(true)) return;
+			g_wrScanAt = now + every;
+			std::thread(WrScanModels).detach();
+		}
+		double WrNow()
+		{
+			static LARGE_INTEGER f{};
+			if (!f.QuadPart) QueryPerformanceFrequency(&f);
+			LARGE_INTEGER c{};
+			QueryPerformanceCounter(&c);
+			return static_cast<double>(c.QuadPart) / static_cast<double>(f.QuadPart);
+		}
+		const float* WrData(const WrTrack& tr, std::size_t i)
+		{
+			const auto at = tr.at[i];
+			if (!g_wrView || at + tr.Floats() * 4ULL > g_wrViewSize) return nullptr;
+			return reinterpret_cast<const float*>(g_wrView + at);
+		}
+		// the recorded floating origin of a sample (the first known one when the model was not known yet)
+		std::array<float, 3> WrOrigin(const WrTrack& tr, const float* s)
+		{
+			const float* o = s + tr.count * 16 + 13;
+			if (std::isfinite(o[0])) return { o[0], o[1], o[2] };
+			return tr.off0;
+		}
+		// the absolute place of a track's root at time a_t (false when the track is not there then)
+		bool WrTrackPlace(const WrTrack& tr, double a_t, std::array<float, 4>& out);
+		bool WrTrackRoot(const WrTrack& tr, double a_t, std::array<float, 3>& out)
+		{
+			if (tr.t.empty() || a_t < tr.t.front() - 0.05 || a_t > tr.lastSeen + 0.25) {
+				std::array<float, 4> pl{};
+				if (!WrTrackPlace(tr, a_t, pl)) return false;
+				out = { pl[0], pl[1], pl[2] };
+				return true;
+			}
+			auto it = std::upper_bound(tr.t.begin(), tr.t.end(), static_cast<float>(a_t));
+			const std::size_t i = it == tr.t.begin() ? 0 : static_cast<std::size_t>(it - tr.t.begin()) - 1;
+			const float* s = WrData(tr, i);
+			if (!s) return false;
+			const auto o = WrOrigin(tr, s);
+			out = { s[12] + (std::isfinite(o[0]) ? o[0] : 0.0F), s[13] + (std::isfinite(o[1]) ? o[1] : 0.0F), s[14] + (std::isfinite(o[2]) ? o[2] : 0.0F) };
+			return true;
+		}
+
+		// an actor's place and facing (false when it does not read as one)
+		bool WrActorPlace(GuestAddress actor, std::array<float, 4>& out)
+		{
+			if (!actor) return false;
+			const auto p = Rd<std::array<float, 3>>(actor + 796);
+			const float fx = Rd<float>(actor + 816), fz = Rd<float>(actor + 840);
+			if (!std::isfinite(p[0]) || !std::isfinite(p[1]) || !std::isfinite(p[2]) || std::abs(p[0]) > 1e5F || std::abs(p[1]) > 1e5F || std::abs(p[2]) > 1e5F) return false;
+			const float n = fx * fx + fz * fz;
+			out = { p[0], p[1], p[2], n > 0.25F && n < 4.0F ? std::atan2(fx, fz) : NAN };
+			return true;
+		}
+		// a track's recorded actor place at a_t (lerped; false outside its path)
+		bool WrTrackPlace(const WrTrack& tr, double a_t, std::array<float, 4>& out)
+		{
+			if (tr.pt.empty() || a_t < tr.pt.front() - 0.05 || a_t > tr.pt.back() + 0.1) return false;
+			auto it = std::upper_bound(tr.pt.begin(), tr.pt.end(), static_cast<float>(a_t));
+			const std::size_t i = it == tr.pt.begin() ? 0 : static_cast<std::size_t>(it - tr.pt.begin()) - 1;
+			out = tr.pp[i];
+			if (i + 1 < tr.pt.size() && tr.pt[i + 1] - tr.pt[i] < 0.5F && a_t > tr.pt[i]) {
+				const float w = std::clamp(static_cast<float>((a_t - tr.pt[i]) / (tr.pt[i + 1] - tr.pt[i])), 0.0F, 1.0F);
+				const auto& b = tr.pp[i + 1];
+				for (int k = 0; k < 3; ++k) out[k] += (b[k] - out[k]) * w;
+				if (std::isfinite(out[3]) && std::isfinite(b[3])) out[3] += std::remainder(b[3] - out[3], 6.2831853F) * w;
+			}
+			return true;
+		}
+		// recording, 20 times a second: every known character actor's place, also for skeletons the game is not animating now
+		void WrSamplePlaces()
+		{
+			std::vector<std::pair<GuestAddress, GuestAddress>> list;  // model, actor
+			{
+				std::scoped_lock l(g_wrModelMutex);
+				list.assign(g_wrActorAt.begin(), g_wrActorAt.end());
+			}
+			const float now = static_cast<float>(WrNow() - g_wrT0);
+			bool areaUsesOffset = false;  // (an area without the floating origin may never set 0x100: then nothing is filtered on it)
+			for (const auto& [m, actor] : list) if (Rd<std::uint16_t>(m + 764) & 0x100) { areaUsesOffset = true; break; }
+			struct One { GuestAddress model, skel; std::uint32_t count; std::array<float, 4> place; };
+			std::vector<One> got;
+			got.reserve(list.size());
+			for (const auto& [m, actor] : list) {
+				if (Rd<GuestAddress>(m) != 0x84c28cc8 || Rd<GuestAddress>(actor) != 0x84b45e18) continue;
+				const auto skel = Rd<GuestAddress>(m + 248);
+				const auto count = skel ? Rd<std::uint16_t>(skel + 0x48) : 0;
+				One o{ m, skel, count, {} };
+				if (!count || count > 1024 || !WrActorPlace(actor, o.place)) continue;
+				// (characters only: items, bombs and seeds have the same actor class, and pooled ones wait somewhere out of sight)
+				const auto name = ModelName(m);
+				if (!(name.starts_with("Npc_") || name.starts_with("Enemy_") || name.starts_with("Animal_") || name.starts_with("Horse_") || name.starts_with("Player_") || name.starts_with("Dm_Npc") || WrIsLoot(name))) continue;
+				// (loot waits in a pool until dropped: model flags 0x80 there, 0x180 once in the world, lab wr31; only the latter counts)
+				// (the same for characters: pooled Stalchilds, Skulltulas and fish waiting out of the world gave the user's take dozens
+				// of ghost tracks with a path but no pose, 2026-12-04)
+				if (areaUsesOffset && !(Rd<std::uint16_t>(m + 764) & 0x100)) continue;
+				got.push_back(o);
+			}
+			AcquireSRWLockExclusive(&g_wrLock);
+			if (g_wrState.load(std::memory_order_relaxed) == 1)
+				for (const auto& o : got) {
+					int idx = -1;
+					if (const auto it = g_wrRecIndex.find(o.skel); it != g_wrRecIndex.end() && g_wrTracks[it->second].count == o.count) idx = it->second;
+					if (idx < 0) {
+						idx = static_cast<int>(g_wrTracks.size());
+						g_wrRecIndex[o.skel] = idx;
+						auto& n = g_wrTracks.emplace_back();
+						n.skel = o.skel, n.count = o.count;
+					}
+					auto& tr = g_wrTracks[static_cast<std::size_t>(idx)];
+					if (!tr.model) tr.model = o.model, tr.name = ModelName(o.model);
+					if (!tr.pp.empty() && now - tr.pt.back() < 1.0F) {  // (unchanged: not stored again, except once a second)
+						const auto& l = tr.pp.back();
+						if (std::abs(l[0] - o.place[0]) + std::abs(l[1] - o.place[1]) + std::abs(l[2] - o.place[2]) < 0.002F &&
+							(std::isfinite(l[3]) == std::isfinite(o.place[3])) && (!std::isfinite(l[3]) || std::abs(std::remainder(l[3] - o.place[3], 6.2831853F)) < 0.002F)) continue;
+					}
+					tr.pt.push_back(now), tr.pp.push_back(o.place);
+				}
+			ReleaseSRWLockExclusive(&g_wrLock);
+		}
+
+		// recording, after the game's solve of one skeleton (a game thread)
+		void WrRecord(GuestAddress skeleton, GuestAddress world, std::uint32_t count)
+		{
+			const float now = static_cast<float>(WrNow() - g_wrT0);
+			const GuestAddress model = WrFindModel(skeleton);
+			thread_local std::vector<float> s;
+			s.resize(count * 16ULL + 16);
+			if (!SafeCopy(s.data(), g_base + world, 64ULL * count)) return;
+			if (model) {
+				const auto mm = Rd<std::array<float, 13>>(model + 0x40);
+				const auto off = Rd<std::array<float, 3>>(model + 0x2D0);
+				std::copy(mm.begin(), mm.end(), s.begin() + count * 16);
+				std::copy(off.begin(), off.end(), s.begin() + count * 16 + 13);
+			} else std::fill(s.begin() + count * 16, s.end(), NAN);
+			AcquireSRWLockExclusive(&g_wrLock);
+			if (g_wrState.load(std::memory_order_relaxed) != 1 || g_wrFull) { ReleaseSRWLockExclusive(&g_wrLock); return; }
+			int idx = -1;
+			if (const auto it = g_wrRecIndex.find(skeleton); it != g_wrRecIndex.end() && g_wrTracks[it->second].count == count) idx = it->second;
+			if (idx < 0) {  // first sight (or the memory was taken by another skeleton): a new track
+				idx = static_cast<int>(g_wrTracks.size());
+				g_wrRecIndex[skeleton] = idx;
+				auto& tr = g_wrTracks.emplace_back();
+				tr.skel = skeleton, tr.count = count;
+			}
+			auto& tr = g_wrTracks[static_cast<std::size_t>(idx)];
+			if (!tr.model && model) {
+				tr.model = model;
+				tr.name = ModelName(model);
+			}
+			if (model && !std::isfinite(tr.off0[0])) tr.off0 = { s[count * 16 + 13], s[count * 16 + 14], s[count * 16 + 15] };
+			const auto store = [&](const float* data, float at) {
+				const std::size_t bytes = (count * 16ULL + 16) * 4;
+				const std::size_t was = g_wrBuf.size();
+				g_wrBuf.resize(was + bytes);
+				std::memcpy(g_wrBuf.data() + was, data, bytes);
+				tr.t.push_back(at);
+				tr.at.push_back(g_wrSize);
+				g_wrSize += bytes;
+			};
+			if (!tr.t.empty() && now - tr.t.back() < 0.004F) {  // (solved twice in one game update: the later one counts)
+				tr.lastSeen = now;
+			} else if (!tr.last.empty() && std::memcmp(tr.last.data(), s.data(), s.size() * 4) == 0) {
+				tr.skipped = true;  // unchanged (a tree, a door)
+				tr.lastSeen = now;
+			} else {
+				if (tr.skipped && !tr.last.empty()) store(tr.last.data(), tr.lastSeen);  // (still until then: no slide from the old sample)
+				store(s.data(), now);
+				tr.last.assign(s.begin(), s.end());
+				tr.skipped = false;
+				tr.lastSeen = now;
+			}
+			if (g_wrSize > kWrMaxBytes) g_wrFull = true;
+			ReleaseSRWLockExclusive(&g_wrLock);
+		}
+		// playing, after the game's solve of one skeleton (a game thread)
+		bool WrItemJump(const WrTrack& tr, const float* a, const float* c);
+		// a character recorded only as a path (off the game's camera all through the take, a villager walking behind Link): its own live
+		// pose, last solved by the game, turned and moved onto the path. Kept here so it can be drawn every frame from that pose, not only
+		// on the rare frames the game solves it (the per-frame driver folded such characters away, so they vanished).
+		struct WrLiveBase { std::vector<float> j; std::array<float, 4> have{}; std::array<float, 3> sphere{}; };
+		std::mutex g_wrBaseMutex;
+		std::unordered_map<GuestAddress, WrLiveBase> g_wrBase;
+		void WrPathPose(float* m, std::uint32_t count, const std::array<float, 4>& have, const std::array<float, 4>& want, const std::array<float, 3>& o)
+		{
+			const float px = have[0] - o[0], pz = have[2] - o[2];  // pivot: the live actor, in joint space
+			const float ang = std::isfinite(want[3]) && std::isfinite(have[3]) ? want[3] - have[3] : 0.0F;
+			const float cs = std::cos(ang), sn = std::sin(ang);
+			for (std::uint32_t j = 0; j < count; ++j, m += 16) {
+				for (int c = 0; c < 3; ++c) {
+					const float x = m[c * 4], z = m[c * 4 + 2];
+					m[c * 4] = x * cs + z * sn, m[c * 4 + 2] = -x * sn + z * cs;
+				}
+				const float x = m[12] - px, z = m[14] - pz;
+				m[12] = px + x * cs + z * sn + (want[0] - have[0]);
+				m[13] += want[1] - have[1];
+				m[14] = pz - x * sn + z * cs + (want[2] - have[2]);
+			}
+		}
+		// distance walked along a track's path up to a_t (metres)
+		float WrPathDist(const WrTrack& tr, double a_t)
+		{
+			if (tr.pd.empty()) return 0.0F;
+			auto it = std::upper_bound(tr.pt.begin(), tr.pt.end(), static_cast<float>(a_t));
+			if (it == tr.pt.begin()) return 0.0F;
+			const std::size_t i = static_cast<std::size_t>(it - tr.pt.begin()) - 1;
+			if (i + 1 >= tr.pt.size()) return tr.pd.back();
+			const float w = std::clamp(static_cast<float>((a_t - tr.pt[i]) / std::max(1e-4F, tr.pt[i + 1] - tr.pt[i])), 0.0F, 1.0F);
+			return tr.pd[i] + (tr.pd[i + 1] - tr.pd[i]) * w;
+		}
+		std::atomic<bool> g_wrLoops{ true };  // hk wr loops 0|1
+		// A character the game did not animate during part of the take (off its camera) slid along its path frozen in one pose (the user
+		// 2026-12-04: Cucco wings not flapping, the village man). Its own recorded joints from the moments it WAS animated are searched for a
+		// stretch whose last pose matches its first (root-relative, turned to its facing): played over and over there, it walks / idles with
+		// its own animation. A guess at what it did off camera, built only from its own recording (ESTIMATE: thresholds below).
+		void WrFindLoops(WrTrack& tr)
+		{
+			tr.loopMove = tr.loopStill = {};
+			tr.pd.assign(tr.pt.size(), 0.0F);
+			for (std::size_t i = 1; i < tr.pt.size(); ++i) {
+				const auto& a = tr.pp[i - 1];
+				const auto& b = tr.pp[i];
+				tr.pd[i] = tr.pd[i - 1] + std::hypot(b[0] - a[0], b[2] - a[2]);
+			}
+			if (tr.pt.size() < 4 || tr.t.size() < 12 || tr.count < 2 || WrIsItem(tr.name)) return;
+			// features: up to 20 joints, root-relative, turned by the path's facing at that moment
+			const std::uint32_t nj = std::min<std::uint32_t>(20, tr.count - 1);
+			const std::size_t n = tr.t.size();
+			std::vector<float> f(n * nj * 3ULL, NAN);
+			std::vector<char> ok(n, 0);
+			for (std::size_t i = 0; i < n; ++i) {
+				const float* d = WrData(tr, i);
+				std::array<float, 4> pl{};
+				if (!d || !WrTrackPlace(tr, tr.t[i], pl)) continue;
+				const float yaw = std::isfinite(pl[3]) ? pl[3] : 0.0F, cs = std::cos(-yaw), sn = std::sin(-yaw);
+				for (std::uint32_t k = 0; k < nj; ++k) {
+					const std::uint32_t j = 1 + k * (tr.count - 1) / nj;
+					const float x = d[j * 16 + 12] - d[12], y = d[j * 16 + 13] - d[13], z = d[j * 16 + 14] - d[14];
+					float* o = f.data() + (i * nj + k) * 3ULL;
+					o[0] = x * cs + z * sn, o[1] = y, o[2] = -x * sn + z * cs;
+				}
+				ok[i] = 1;
+			}
+			const auto dist = [&](std::size_t i, std::size_t j) {
+				float sum = 0;
+				for (std::size_t k = 0; k < nj * 3ULL; ++k) { const float e = f[i * nj * 3ULL + k] - f[j * nj * 3ULL + k]; sum += e * e; }
+				return std::sqrt(sum / static_cast<float>(nj));
+			};
+			// (ESTIMATES: walking above 0.4 m/s, standing under 0.15; a stretch of 0.5-2.5 s walking, 1-4 s standing; joints within 4 cm rms)
+			float bestMove = 0.04F, bestStill = 0.04F;
+			std::size_t runStart = 0;
+			for (std::size_t i = 0; i < n; ++i) {
+				if (!ok[i] || (i > 0 && (tr.t[i] - tr.t[i - 1] >= 0.25F || !ok[i - 1]))) runStart = i;
+				if (!ok[i]) continue;
+				for (std::size_t a = runStart; a + 3 < i; ++a) {
+					const float len = tr.t[i] - tr.t[a];
+					if (len < 0.5F) break;
+					if (len > 4.0F) continue;
+					const float sp = (WrPathDist(tr, tr.t[i]) - WrPathDist(tr, tr.t[a])) / len;
+					const bool move = sp > 0.4F && len <= 2.5F, still = sp < 0.15F && len >= 1.0F;
+					if (!move && !still) continue;
+					const float e = dist(a, i);
+					if (move && e < bestMove) bestMove = e, tr.loopMove = { a, i, sp };
+					if (still && e < bestStill) {
+						// (a stretch in which it hardly moved at all is no idle: it was standing still, already held right)
+						float spread = 0;
+						for (std::size_t k = a + 1; k <= i; ++k) spread = std::max(spread, dist(a, k));
+						if (spread > 0.01F) bestStill = e, tr.loopStill = { a, i, sp };
+					}
+				}
+			}
+		}
+		// the pose for a_T from one of the track's loops, turned and moved onto the path place a_want; joints relative to the live model's
+		// origin a_nowOff. a_centre: the model's culling-sphere centre moved the same way. False when the track has no fitting loop.
+		bool WrLoopPose(const WrTrack& tr, double a_T, const std::array<float, 4>& a_want, const std::array<float, 3>& a_nowOff, std::vector<float>& a_out, std::array<float, 3>& a_centre)
+		{
+			if (!g_wrLoops.load(std::memory_order_relaxed) || tr.pd.empty()) return false;
+			const float sp = (WrPathDist(tr, a_T + 0.25) - WrPathDist(tr, a_T - 0.25)) / 0.5F;
+			const auto& L = sp >= 0.25F ? tr.loopMove : tr.loopStill;
+			if (L.b <= L.a || L.b >= tr.t.size()) return false;
+			const float len = tr.t[L.b] - tr.t[L.a];
+			// walking: the phase follows the distance walked (feet keep pace with the path); standing: the clock
+			const double run = sp >= 0.25F && L.speed > 0.05F ? WrPathDist(tr, a_T) / L.speed : a_T;
+			const float ph = tr.t[L.a] + static_cast<float>(std::fmod(std::max(0.0, run), static_cast<double>(len)));
+			auto it = std::upper_bound(tr.t.begin() + static_cast<std::ptrdiff_t>(L.a), tr.t.begin() + static_cast<std::ptrdiff_t>(L.b) + 1, ph);
+			std::size_t i = static_cast<std::size_t>(it - tr.t.begin());
+			i = i > L.a ? i - 1 : L.a;
+			if (i >= L.b) i = L.b - 1;
+			const float* a = WrData(tr, i);
+			const float* c = WrData(tr, i + 1);
+			if (!a || !c) return false;
+			const float w = std::clamp((ph - tr.t[i]) / std::max(1e-4F, tr.t[i + 1] - tr.t[i]), 0.0F, 1.0F);
+			std::array<float, 4> have{}, have2{};
+			if (!WrTrackPlace(tr, tr.t[i], have) || !WrTrackPlace(tr, tr.t[i + 1], have2)) return false;
+			for (int k = 0; k < 3; ++k) have[k] += (have2[k] - have[k]) * w;
+			if (std::isfinite(have[3]) && std::isfinite(have2[3])) have[3] += std::remainder(have2[3] - have[3], 6.2831853F) * w;
+			const auto ra = WrOrigin(tr, a), rc = WrOrigin(tr, c);
+			a_out.assign(tr.count * 16ULL, 0.0F);
+			for (std::uint32_t j = 0; j < tr.count; ++j) {
+				float* o = a_out.data() + j * 16ULL;
+				for (int k = 0; k < 16; ++k) o[k] = a[j * 16 + k] + (c[j * 16 + k] - a[j * 16 + k]) * w;
+				for (int k = 0; k < 3; ++k) {
+					const float da = std::isfinite(ra[k]) ? ra[k] - a_nowOff[k] : 0.0F, dc = std::isfinite(rc[k]) ? rc[k] - a_nowOff[k] : da;
+					o[12 + k] += da + (dc - da) * w;
+				}
+			}
+			// the sphere centre (world units) as a one-joint pose through the same move
+			std::array<float, 16> ctr{};
+			const float* am = a + tr.count * 16ULL;
+			const float* cm = c + tr.count * 16ULL;
+			const bool hasC = std::isfinite(am[10]) && std::isfinite(cm[10]);
+			if (hasC) for (int k = 0; k < 3; ++k) ctr[12 + k] = am[10 + k] + (cm[10 + k] - am[10 + k]) * w - a_nowOff[k];
+			WrPathPose(a_out.data(), tr.count, have, a_want, a_nowOff);
+			if (hasC) {
+				WrPathPose(ctr.data(), 1, have, a_want, a_nowOff);
+				for (int k = 0; k < 3; ++k) a_centre[k] = ctr[12 + k] + a_nowOff[k];
+			} else a_centre = { NAN, NAN, NAN };
+			return true;
+		}
+		std::atomic<std::uint64_t> g_wrLoopWrites{ 0 };
+		void WrPlayOne(GuestAddress skeleton, GuestAddress world, std::uint32_t count)
+		{
+			AcquireSRWLockShared(&g_wrLock);
+			const auto it = g_wrBind.find(skeleton);
+			if (it == g_wrBind.end()) { ReleaseSRWLockShared(&g_wrLock); return; }
+			const WrBound b = it->second;
+			const WrTrack* tr = b.track >= 0 && static_cast<std::size_t>(b.track) < g_wrTracks.size() ? &g_wrTracks[static_cast<std::size_t>(b.track)] : nullptr;
+			const double T = g_wrPlayT.load(std::memory_order_relaxed);
+			thread_local std::vector<float> out;
+			out.assign(count * 16ULL, 0.0F);
+			bool shown = false;
+			std::array<float, 13> mm{};
+			bool hasMm = false;
+			// a gap: the game did not animate it then (off its camera), unless the two samples are the same (it stood still)
+			const auto inGap = [&](std::size_t i) {
+				if (!tr || tr->pt.empty() || i + 1 >= tr->t.size() || tr->t[i + 1] - tr->t[i] < 0.5F || T - tr->t[i] < 0.25) return false;
+				const float* x = WrData(*tr, i);
+				const float* y = WrData(*tr, i + 1);
+				return !x || !y || std::memcmp(x, y, 64ULL * tr->count) != 0;
+			};
+			std::size_t pi = 0;
+			bool poseOk = false;
+			if (tr && tr->count == count && !tr->t.empty() && T >= std::max(tr->t.front(), tr->begin) - 0.05 && T <= std::min(tr->lastSeen, tr->end) + 0.25) {
+				auto ti = std::upper_bound(tr->t.begin(), tr->t.end(), static_cast<float>(T));
+				pi = ti == tr->t.begin() ? 0 : static_cast<std::size_t>(ti - tr->t.begin()) - 1;
+				poseOk = !inGap(pi);
+			}
+			if (poseOk) {
+				const std::size_t i = pi;
+				const float* a = WrData(*tr, i);
+				const float* c = nullptr;
+				float w = 0;
+				if (i + 1 < tr->t.size() && tr->t[i + 1] - tr->t[i] < 0.25F && T > tr->t[i]) {
+					c = WrData(*tr, i + 1);
+					if (WrItemJump(*tr, a, c)) c = nullptr;
+					w = std::clamp(static_cast<float>((T - tr->t[i]) / (tr->t[i + 1] - tr->t[i])), 0.0F, 1.0F);
+				}
+				if (a) {
+					std::array<float, 3> d{};
+					const auto ro = WrOrigin(*tr, a);
+					if (b.model && std::isfinite(ro[0])) {
+						const auto nowOff = Rd<std::array<float, 3>>(b.model + 0x2D0);
+						for (int k = 0; k < 3; ++k) d[k] = ro[k] - nowOff[k];
+					}
+					std::array<float, 3> dc = d;
+					if (c && b.model) {  // (the next sample may be past a 10 m origin step)
+						const auto rc = WrOrigin(*tr, c);
+						const auto nowOff = Rd<std::array<float, 3>>(b.model + 0x2D0);
+						if (std::isfinite(rc[0])) for (int k = 0; k < 3; ++k) dc[k] = rc[k] - nowOff[k];
+					}
+					for (std::uint32_t j = 0; j < count; ++j) {
+						float* o = out.data() + j * 16ULL;
+						const float* x = a + j * 16ULL;
+						if (c) {
+							const float* y = c + j * 16ULL;
+							for (int k = 0; k < 16; ++k) o[k] = x[k] + (y[k] - x[k]) * w;
+							for (int k = 0; k < 3; ++k) o[12 + k] += d[k] + (dc[k] - d[k]) * w;
+						} else {
+							std::memcpy(o, x, 64);
+							for (int k = 0; k < 3; ++k) o[12 + k] += d[k];
+						}
+					}
+					const float* am = a + count * 16ULL;
+					if (std::isfinite(am[0])) {
+						for (int k = 0; k < 13; ++k) mm[k] = c && std::isfinite(c[count * 16ULL]) ? am[k] + (c[count * 16ULL + k] - am[k]) * w : am[k];
+						hasMm = true;
+					}
+					shown = true;
+				}
+			}
+			// no joints recorded now (off the game's camera in the take): its own recorded loop if it has one, on the recorded path
+			std::array<float, 4> want{}, have{};
+			std::array<float, 3> loopCtr{ NAN, NAN, NAN };
+			if (!shown && tr && tr->count == count && b.model && T >= tr->begin - 0.05 && T <= tr->end + 0.1 && WrTrackPlace(*tr, T, want)) {
+				std::array<float, 3> ctr{};
+				if (WrLoopPose(*tr, T, want, Rd<std::array<float, 3>>(b.model + 0x2D0), out, ctr)) {
+					shown = true;
+					loopCtr = ctr;
+					g_wrLoopWrites.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+			if (!shown && tr && tr->count == count && b.actor && b.model && T >= tr->begin - 0.05 && T <= tr->end + 0.1 && WrTrackPlace(*tr, T, want) && WrActorPlace(b.actor, have) && SafeCopy(out.data(), g_base + world, 64ULL * count)) {
+				const auto o = Rd<std::array<float, 3>>(b.model + 0x2D0);
+				{
+					std::scoped_lock bl(g_wrBaseMutex);
+					auto& base = g_wrBase[skeleton];
+					base.j.assign(out.begin(), out.end()), base.have = have;
+					SafeCopy(base.sphere.data(), g_base + b.model + 0x68, 12);
+				}
+				WrPathPose(out.data(), count, have, want, o);
+				shown = true;
+				g_wrPathWrites.fetch_add(1, std::memory_order_relaxed);
+			}
+			ReleaseSRWLockShared(&g_wrLock);
+			if (!shown) {
+				// folded away: every joint shrunk to 1/10000 at the skeleton's own root (the game's matrices stay invertible:
+				// all-zero ones were followed by a crash in the game's skeleton update, lab run wr13)
+				std::array<float, 3> root{};
+				if (!SafeCopy(root.data(), g_base + world + 48, 12)) return;
+				for (std::uint32_t j = 0; j < count; ++j) {
+					float* o = out.data() + j * 16ULL;
+					std::fill(o, o + 16, 0.0F);
+					o[0] = o[5] = o[10] = 1e-4F, o[15] = 1.0F;
+					o[12] = root[0], o[13] = root[1], o[14] = root[2];
+				}
+			}
+			std::array<float, 3> oldRoot{}, sphere{};
+			const bool haveOld = SafeCopy(oldRoot.data(), g_base + world + 48, 12) && b.model && SafeCopy(sphere.data(), g_base + b.model + 0x68, 12);
+			SafeCopy(g_base + world, out.data(), 64ULL * count);
+			// the model's culling sphere (+0x68 centre, world units; +0x74 radius) is worked out in the game's solve, before these joints
+			// are written: it stayed where the live character really stands, and the game left the replayed one out whenever that spot
+			// was off screen (Link vanished and came back while the camera followed him, lab wr76). Put on the drawn place: the recorded
+			// centre for the same model, else moved by as much as the root joint moved.
+			if (shown && b.model && Rd<GuestAddress>(b.model) == 0x84c28cc8 && g_wrSphere.load(std::memory_order_relaxed)) {
+				std::array<float, 3> centre{ NAN, NAN, NAN };
+				if (std::isfinite(loopCtr[0]) && tr && ModelName(b.model) == tr->name) centre = loopCtr;
+					else if (hasMm && std::isfinite(mm[10]) && tr && ModelName(b.model) == tr->name) centre = { mm[10], mm[11], mm[12] };
+				else if (haveOld) for (int k = 0; k < 3; ++k) centre[k] = sphere[k] + out[12 + k] - oldRoot[k];
+				if (std::isfinite(centre[0]) && std::isfinite(centre[1]) && std::isfinite(centre[2])) Wr(b.model + 0x68, centre);
+			}
+			if (shown) {
+				if (hasMm && b.model && g_wrWriteModel.load(std::memory_order_relaxed)) Wr(b.model + 0x40, mm);
+				// a held item is drawn from its model matrix (12 floats at +0x44, translation +0x68, world units), which the game's
+				// ModelBind calc writes: its joints alone left the replayed hand empty (lab wr39). Only into a model of the same name.
+				else if (hasMm && b.model && tr && WrIsItem(tr->name) && g_wrItemModel.load(std::memory_order_relaxed) && Rd<GuestAddress>(b.model) == 0x84c28cc8 && ModelName(b.model) == tr->name)
+					WrWriteItemModel(b.model, mm.data() + 1);
+				g_wrWrites.fetch_add(1, std::memory_order_relaxed);
+			} else g_wrFolds.fetch_add(1, std::memory_order_relaxed);
+		}
+		void WrDriveItems(int a_caller = 0);
+		void WrPost(GuestAddress skeleton, std::uint32_t, std::uint32_t)
+		{
+			const int state = g_wrState.load(std::memory_order_relaxed);
+			if (!state || !skeleton) return;
+			const auto world = Rd<GuestAddress>(skeleton + 32);
+			const auto count = Rd<std::uint16_t>(skeleton + 0x48);
+			if (!world || !count || count > 1024) return;
+			g_wrSolves.fetch_add(1, std::memory_order_relaxed);
+			{
+				std::scoped_lock l(g_wrSolvedMutex);
+				g_wrSolvedAt[skeleton] = GetTickCount64();
+				g_wrLastSolveTick.store(GetTickCount64(), std::memory_order_relaxed);
+			}
+			if (state == 1) WrRecord(skeleton, world, count);
+			else {
+				WrPlayOne(skeleton, world, count);
+				// (once a frame from any solve as well: the held-item calc that drove it stops when the live Link is off the game's
+				// camera, and his replayed pose then stood still while the recorded one ran on, lab wr79)
+				WrDriveItems(1);
+			}
+		}
+		// The game's ModelBind per-frame calc (guest f_83b3dea0, x0 = the bind) places a held item (Link's sword) on its holder's bone.
+		// It is never one of the hooked joint solves, so the sword was missing from takes (the user 2026-12-04, lab wr33: the drawn
+		// sword's world joints change every frame, "solved lately" false). After the calc its model's skeleton is treated as solved.
+		std::uint8_t* ModuleSymbol(HMODULE m, const char* a_name, bool a_prefix);  // (defined further down)
+		// Lab probe (test only): hook any lifted guest function by its COFF name and log its first calls: x0..x5, the guest return
+		// address (x30) and a C string at each argument if one is there. hk wr probe <f_xxxxxxxx> [calls]. Four slots.
+		struct WrProbe { GuestFunction orig = nullptr; std::string name, filter; std::atomic<int> left{ 0 }; std::atomic<std::uint64_t> calls{ 0 }; };
+		WrProbe g_wrProbe[4];
+		std::string WrProbeStr(GuestAddress a)
+		{
+			if (a < 0x80000000ULL || a >= kGuestSize) return {};
+			char buf[48]{};
+			if (!SafeCopy(buf, g_base + a, sizeof buf - 1)) return {};
+			const std::size_t n = strnlen(buf, sizeof buf);
+			if (n < 3 || !std::all_of(buf, buf + n, [](char ch) { return ch >= 0x20 && ch < 0x7f; })) return {};
+			return std::string(buf, n);
+		}
+		template <int I> void HkProbe(void* context)
+		{
+			auto& P = g_wrProbe[I];
+			const auto* x = static_cast<const GuestAddress*>(context);
+			P.calls.fetch_add(1, std::memory_order_relaxed);
+			if (P.left.load(std::memory_order_relaxed) > 0) {
+				std::string strs;
+				for (int k = 0; k < 6; ++k) {
+					if (auto t = WrProbeStr(x[k]); !t.empty()) strs += std::format(" x{}=\"{}\"", k, t);
+					else if (auto u = x[k] >= 0x80000000ULL && x[k] < kGuestSize ? WrProbeStr(Rd<GuestAddress>(x[k])) : std::string(); !u.empty()) strs += std::format(" [x{}]=\"{}\"", k, u);
+				}
+				if ((!P.filter.empty() && strs.find(P.filter) == std::string::npos) || P.left.fetch_sub(1) <= 0) { P.orig(context); return; }
+				std::string stack;  // the guest frame chain: [fp] = caller fp, [fp + 8] = its return address
+				for (GuestAddress fp = x[29], k = 0; k < 8 && fp > 0x1000 && fp < kGuestSize; ++k) {
+					const auto ret = Rd<GuestAddress>(fp + 8);
+					if (!ret) break;
+					stack += std::format(" 0x{:x}", ret);
+					fp = Rd<GuestAddress>(fp);
+				}
+				log::Info("probe {}: x0 0x{:x} x1 0x{:x} x2 0x{:x} x3 0x{:x} x4 0x{:x} x5 0x{:x} lr 0x{:x} stack{}{}", P.name, x[0], x[1], x[2], x[3], x[4], x[5], x[30], stack, strs);
+			}
+			P.orig(context);
+		}
+		constexpr void (*kProbeHooks[4])(void*) = { &HkProbe<0>, &HkProbe<1>, &HkProbe<2>, &HkProbe<3> };
+		void WrProbeStart(const std::string& name, int n, const std::string& filter = {})
+		{
+			for (auto& P : g_wrProbe) if (P.name == name) { P.filter = filter; P.left = n; log::Info("probe {}: {} more calls logged ({} so far)", name, n, P.calls.load()); return; }
+			for (int i = 0; i < 4; ++i) {
+				auto& P = g_wrProbe[i];
+				if (!P.name.empty()) continue;
+				auto* fn = ModuleSymbol(GetModuleHandleW(nullptr), name.c_str(), false);
+				if (!fn) { log::Info("probe {}: no such symbol", name); return; }
+				P.name = name, P.filter = filter, P.left = n;
+				if (MH_CreateHook(fn, reinterpret_cast<void*>(kProbeHooks[i]), reinterpret_cast<void**>(&P.orig)) != MH_OK || MH_EnableHook(fn) != MH_OK) { P.name.clear(); log::Info("probe {}: hook failed", name); return; }
+				log::Info("probe {}: hooked at {}", name, static_cast<void*>(fn));
+				return;
+			}
+			log::Info("probe: all four slots in use");
+		}
+		// Effects in takes (2026-12-04, lab wr42-wr44). Every effect an actor fires goes through the xlink emit f_8045fd50
+		// (x0 = the actor's xlink instance, x1 -> the asset name, e.g. "Blur_Default" = the sword trail; called from the per-frame
+		// xlink update f_804da430), which calls game::effect::EffectCallbackProcessSet::eventCreate (f_8012dae0) for an effect.
+		// The same emit also fires sounds ("AttackSwing"): only emits that reached eventCreate are recorded (the take's WAV
+		// already has the sounds). In playback each is fired again through the same function at its time, from Link's update.
+		// Its pointers belong to the game session that recorded it: kept in <take>.emits with a session token, used only then.
+		// a[1] / a[2] point into per-frame xlink memory that is reused at once (lab wr50: the re-fire never reached the by-name
+		// emit with its name): the name pointer [a1] (a resource string, stable in the session) and 64 bytes at a2 are kept.
+		struct WrEmitV1 { float t = 0; GuestAddress a[4]{}; char name[40]{}; GuestAddress namePtr = 0; std::uint8_t blob[64]{}; GuestAddress v0 = 0, v1 = 0; std::uint32_t kind = 0; std::uint32_t flags = 0; GuestAddress ownerSkel = 0; };  // flags 1: the copied block points into the recording thread's stack (never played again)  // ownerSkel: the skeleton of the actor that holds the user (lab wr56)  // kind 0: emit f_8045fd50 (x1 -> name), 1: keyword emit f_80460170 (x1 = name)  // v0 / v1: the instance's and its effect user's vtables when recorded
+		// Effects in another game session (2026-12-05). The 64-byte block of an emit holds pointers: into the game image and boot-time
+		// heap (the same in every session: e.g. 0x84994a90, 0x100a3a9710 seen in both the user's take and a lab take) and into this
+		// session's heap, which belong to the emitting actor. For each session pointer the place it was found is kept: inside the
+		// effect user, the actor or its components, or inside an object one of those points at (base, o1 = where that pointer is
+		// stored, delta = offset into the object). In another session (or after a map load) the same path from the live actor that
+		// draws the track gives the pointer again. flags 2: every session pointer was found (the emit can be translated).
+		struct WrPath { std::uint8_t base = 0; std::uint8_t deep = 0; std::uint16_t o1 = 0xFFFF; std::uint16_t o2 = 0; std::uint16_t pad = 0; std::int32_t delta = 0; };  // base 0: kept, 1 user, 2 actor, 3 components, 0xFF not found; deep 1: [[base + o1] + o2] + delta (a resource the sword trail reads, lab wr145)
+		struct WrEmit : WrEmitV1 { WrPath path[9]{}; std::uint64_t deref[9]{}; };  // [0..7] the block's 8-byte slots, [8] namePtr; deref: the 8 bytes each pointed at when recorded
+		void WrLogOwner(GuestAddress user, const char* name);
+		std::atomic<int> g_wrOwnerLogs{ 0 };
+		std::mutex             g_wrEmitMutex;
+		std::vector<WrEmit>    g_wrEmits;      // recording: appended; playing: the open take's (same session only)
+		// the copied argument block of an emit can hold addresses on the emitting thread's stack, gone by the time it is played:
+		// the game then called through stale stack data and crashed ("Equip", lab wr118). ESTIMATE of the stack's span round sp.
+		bool WrBlobOnStack(const std::uint8_t* blob, std::size_t n, GuestAddress sp)
+		{
+			for (std::size_t k = 0; k + 8 <= n; k += 8) {
+				GuestAddress v;
+				std::memcpy(&v, blob + k, 8);
+				if (v + 0x10000 >= sp && v < sp + 0x100000) return true;
+			}
+			return false;
+		}
+		std::size_t            g_wrEmitNext = 0;
+		double                 g_wrEmitLastT = -1;
+		std::atomic<bool>      g_wrEffects{ true };  // hk wr effects 0|1
+		std::atomic<std::uint64_t> g_wrEmitFired{ 0 }, g_wrEmitSkipped{ 0 }, g_wrEmitMoved{ 0 };
+		thread_local int       t_effectCreates = 0;
+		thread_local bool      t_replayEmit = false;
+		GuestFunction          g_xEmit = nullptr, g_effCreate = nullptr, g_kEmit = nullptr, g_cEmit = nullptr;
+		thread_local int       t_inXEmit = 0, t_inKEmit = 0;
+		std::atomic<int>       g_effHookState{ 0 };
+		// (with the process's start time: Windows reuses process ids, and a take from the user's own game once matched a lab game's
+		// session by its id alone, lab wr59)
+		// map loads seen this session (the map's name changed or went unknown): a load frees every actor, so effects recorded before
+		// it point at freed memory even in the same session (the game read a freed effect handle and crashed, lab wr111)
+		std::atomic<int> g_wrMapGen{ 0 };
+		int              g_wrRecGen = 0, g_wrEmitsGen = -1;
+		std::uint64_t WrSessionToken(int a_gen)
+		{
+			FILETIME created{}, exited{}, kernel{}, user{};
+			GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user);
+			const std::uint64_t start = (static_cast<std::uint64_t>(created.dwHighDateTime) << 32) | created.dwLowDateTime;
+			return ((static_cast<std::uint64_t>(GetCurrentProcessId()) << 32) ^ reinterpret_cast<std::uint64_t>(g_base)) ^ (start * 0x9E3779B97F4A7C15ULL) ^
+				(static_cast<std::uint64_t>(a_gen + 1) * 0xC2B2AE3D27D4EB4FULL);
+		}
+		// An emit's user lives at a fixed place in its actor (lab wr56): through f_8045fd50 [[components +0x58] +0x380],
+		// keyword emits [[components +0x50] +0x3c8]. Returns the owner model's skeleton (0 = not found).
+		GuestAddress WrUserOf(GuestAddress actor, std::uint32_t kind)
+		{
+			const auto comps = actor ? Rd<GuestAddress>(actor + 624) : 0;
+			const auto part = comps ? Rd<GuestAddress>(comps + (kind == 1 ? 0x50 : 0x58)) : 0;
+			return part ? Rd<GuestAddress>(part + (kind == 1 ? 0x3c8 : 0x380)) : 0;
+		}
+		GuestAddress WrEmitOwner(GuestAddress user, std::uint32_t kind, GuestAddress* a_actor = nullptr)
+		{
+			std::scoped_lock l(g_wrModelMutex);
+			for (const auto& [m, actor] : g_wrActorAt) if (WrUserOf(actor, kind) == user) { if (a_actor) *a_actor = actor; return Rd<GuestAddress>(m + 248); }
+			return 0;
+		}
+		// a pointer into this session's heap (ESTIMATE of the range, from the values seen: actors and effect users at 0x104..-0x105..;
+		// boot-time objects at 0x100a.. were the same in two sessions; thread stacks at 0x118.. and up)
+		bool WrSessionHeap(GuestAddress v) { return v >= 0x1010000000ULL && v < 0x1100000000ULL; }
+		bool WrImageLike(std::uint64_t v) { return v >= 0x80000000ULL && v < 0x90000000ULL; }
+		GuestAddress WrEmitSlot(const WrEmit& e, int i)
+		{
+			if (i == 8) return e.namePtr;
+			GuestAddress v;
+			std::memcpy(&v, e.blob + i * 8, 8);
+			return v;
+		}
+		void WrSetEmitSlot(WrEmit& e, int i, GuestAddress v)
+		{
+			if (i == 8) e.namePtr = v;
+			else std::memcpy(e.blob + i * 8, &v, 8);
+		}
+		// recording: where each session pointer of the block was found (see WrPath)
+		void WrFindPaths(WrEmit& e, GuestAddress user, GuestAddress actor)
+		{
+			const GuestAddress comps = actor ? Rd<GuestAddress>(actor + 624) : 0;
+			struct Obj { GuestAddress at; std::uint8_t base; std::uint16_t o1; std::uint32_t size; };
+			std::vector<Obj> objs;
+			const GuestAddress roots[3] = { user, actor, comps };
+			const std::uint32_t sizes[3] = { 0x800, 0x1000, 0x400 };
+			for (int b = 0; b < 3; ++b) if (roots[b]) objs.push_back({ roots[b], static_cast<std::uint8_t>(b + 1), 0xFFFF, sizes[b] });
+			std::vector<GuestAddress> q(0x200);
+			for (int b = 0; b < 3; ++b) {
+				if (!roots[b] || !SafeCopy(q.data(), g_base + roots[b], sizes[b])) continue;
+				for (std::uint32_t k = 0; k < sizes[b] / 8; ++k) if (WrSessionHeap(q[k])) objs.push_back({ q[k], static_cast<std::uint8_t>(b + 1), static_cast<std::uint16_t>(k * 8), 0x4000 });  // (ESTIMATE: objects up to 16 KB; the nearest start wins below)
+			}
+			bool all = true;
+			for (int i = 0; i < 9; ++i) {
+				const auto v = WrEmitSlot(e, i);
+				e.deref[i] = v > 0x1000 ? Rd<std::uint64_t>(v) : 0;
+				e.path[i] = {};
+				if (!WrSessionHeap(v)) continue;
+				e.path[i].base = 0xFF;
+				GuestAddress best = ~0ULL;
+				for (const auto& o : objs)
+					if (v >= o.at && v < o.at + o.size && v - o.at < best) { best = v - o.at; e.path[i].base = o.base, e.path[i].o1 = o.o1, e.path[i].delta = static_cast<std::int32_t>(v - o.at); }
+				if (e.path[i].base == 0xFF) {
+					// two pointers deep (ESTIMATE: an object up to 256 KB, nearest start): the sword trail's [[user + 0x298] + 0x128] + 0x15ce8
+					GuestAddress bestD = ~0ULL;
+					std::vector<GuestAddress> r(0x80);
+					for (const auto& o : objs) {
+						if (o.o1 == 0xFFFF || !SafeCopy(r.data(), g_base + o.at, 0x400)) continue;
+						for (std::size_t j = 0; j < 0x80; ++j)
+							if (WrSessionHeap(r[j]) && v >= r[j] && v - r[j] < 0x40000 && v - r[j] < bestD) {
+								bestD = v - r[j];
+								e.path[i].base = o.base, e.path[i].deep = 1, e.path[i].o1 = o.o1, e.path[i].o2 = static_cast<std::uint16_t>(j * 8), e.path[i].delta = static_cast<std::int32_t>(bestD);
+							}
+					}
+				}
+				if (e.path[i].base == 0xFF) {
+				all = false;
+					// lab: the nearest object start two pointers deep from the user, the actor or its components (to learn where it lives)
+					static std::atomic<int> logs{ 0 };
+					if (logs.fetch_add(1) < 8) {
+						GuestAddress bestD = ~0ULL; std::string where;
+						std::vector<GuestAddress> r(0x80);
+						for (const auto& o : objs) {
+							if (o.o1 == 0xFFFF || !SafeCopy(r.data(), g_base + o.at, 0x400)) continue;
+							for (std::size_t j = 0; j < 0x80; ++j)
+								if (WrSessionHeap(r[j]) && v >= r[j] && v - r[j] < bestD) bestD = v - r[j], where = std::format("[[base {} + 0x{:x}] + 0x{:x}] + 0x{:x}", o.base, o.o1, j * 8, bestD);
+						}
+						log::Info("world replay: emit '{}' slot {} = 0x{:x} not found on its actor; nearest two deep: {}", WrProbeStr(e.namePtr), i, v, where.empty() ? "none" : where);
+					}
+				}
+			}
+			if (all) e.flags |= 2;
+		}
+		// playing: the block's session pointers again from the live actor that draws the owner's track; false if a path cannot be followed
+		// or what it leads to is not the same kind of object (the 8 bytes it pointed at were an image address, e.g. a vtable: they must match)
+		thread_local int t_trFail = -1;  // the slot a translation failed on (lab log)
+		// a_alts: other live actors of the same model (user, actor): a stand-in sword lacks the resource its trail reads
+		// ([[user + 0x298] + 0x128], lab wr148), which every copy of that model shares
+		bool WrTranslate(WrEmit& e, GuestAddress user, GuestAddress actor, const std::vector<std::pair<GuestAddress, GuestAddress>>& a_alts = {})
+		{
+			t_trFail = -1;
+			auto follow = [](const WrPath& p, GuestAddress u, GuestAddress a) -> GuestAddress {
+				const GuestAddress roots[4] = { 0, u, a, a ? Rd<GuestAddress>(a + 624) : 0 };
+				if (p.base > 3 || !roots[p.base]) return 0;
+				auto obj = roots[p.base];
+				if (p.o1 != 0xFFFF) obj = Rd<GuestAddress>(obj + p.o1);
+				if (p.deep) obj = WrSessionHeap(obj) ? Rd<GuestAddress>(obj + p.o2) : 0;
+				return WrSessionHeap(obj) ? obj : 0;
+			};
+			for (int i = 0; i < 9; ++i) {
+				const auto& p = e.path[i];
+				auto v = WrEmitSlot(e, i);
+				if (p.base != 0) {
+					auto obj = follow(p, user, actor);
+					if (!obj && p.deep) for (const auto& [u, a] : a_alts) if ((obj = follow(p, u, a)) != 0) break;
+					if (!obj) return t_trFail = 100 + i, false;
+					v = obj + p.delta;
+					WrSetEmitSlot(e, i, v);
+				}
+				else if (!(v >= 0x1000000000ULL && v < 0x1010000000ULL)) continue;  // (image, numbers: nothing to check)
+				if (WrImageLike(e.deref[i]) && Rd<std::uint64_t>(v) != e.deref[i]) return t_trFail = 200 + i, false;
+			}
+			return true;
+		}
+		std::atomic<int> g_effLog{ 0 };  // lab: hk wr efflog <n>: every effect the game creates, with its name and caller chain
+		void HkEffCreate(void* context)
+		{
+			++t_effectCreates;
+			if (g_effLog.load(std::memory_order_relaxed) > 0 && g_effLog.fetch_sub(1) > 0) {
+				const auto* x = static_cast<const GuestAddress*>(context);
+				std::string stack;
+				for (GuestAddress fp = x[29], k = 0; k < 8 && fp > 0x1000 && fp < kGuestSize; ++k) {
+					const auto ret = Rd<GuestAddress>(fp + 8);
+					if (!ret) break;
+					stack += std::format(" 0x{:x}", ret);
+					fp = Rd<GuestAddress>(fp);
+				}
+				log::Info("effect create '{}' x0 0x{:x} x1 0x{:x} lr 0x{:x} in emit {} {} stack{}", WrProbeStr(Rd<GuestAddress>(x[1])), x[0], x[1], x[30], t_inXEmit, t_inKEmit, stack);
+			}
+			g_effCreate(context);
+		}
+		// effects that belong to the game's interface, not the world (the lock-on cursor): never in a take (the user 2026-12-05)
+		bool WrUiEffect(std::string_view a_name)
+		{
+			return a_name.starts_with("Cursor") || a_name.find("LockOn") != std::string_view::npos;
+		}
+		void HkXEmit(void* context)
+		{
+			const auto* x = static_cast<const GuestAddress*>(context);
+			WrEmit e;
+			for (int k = 0; k < 4; ++k) e.a[k] = x[k];
+			const bool rec = g_wrState.load(std::memory_order_relaxed) == 1 && !t_replayEmit;
+			if (rec) {
+				e.namePtr = Rd<GuestAddress>(e.a[1]);
+				e.v0 = Rd<GuestAddress>(e.a[0]);
+				if (const auto u = Rd<GuestAddress>(e.a[0] + 112)) e.v1 = Rd<GuestAddress>(u);
+				if (e.a[2]) SafeCopy(e.blob, g_base + e.a[2], sizeof e.blob);
+				if (WrBlobOnStack(e.blob, sizeof e.blob, x[31])) e.flags |= 1;
+			}
+			const int before = t_effectCreates;
+			++t_inXEmit;
+			g_xEmit(context);
+			--t_inXEmit;
+			if (t_replayEmit || t_effectCreates == before || g_wrState.load(std::memory_order_relaxed) != 1) return;
+			e.t = static_cast<float>(WrNow() - g_wrT0);
+			const auto n = WrProbeStr(Rd<GuestAddress>(e.a[1]));
+			GuestAddress ownerActor = 0;
+			e.ownerSkel = WrEmitOwner(e.a[0], e.kind, &ownerActor);
+			if (e.ownerSkel && !(e.flags & 1)) WrFindPaths(e, e.a[0], ownerActor);
+			std::memcpy(e.name, n.data(), std::min(n.size(), sizeof e.name - 1));
+			if (WrUiEffect(e.name)) return;
+			std::scoped_lock l(g_wrEmitMutex);
+			if (g_wrEmits.size() < 200000) g_wrEmits.push_back(e);
+		}
+		// keyword emits called directly (not through f_8045fd50): e.g. an enemy's death burst. x1 = the name string itself.
+		// lab: which actor holds an emit's user object, and where (actor +a, components +a, or [components +a] +b)
+		void WrLogOwner(GuestAddress user, const char* name)
+		{
+			if (g_wrOwnerLogs.fetch_add(1) >= 30) return;
+			std::vector<std::pair<GuestAddress, GuestAddress>> actors;
+			{
+				std::scoped_lock l(g_wrModelMutex);
+				actors.assign(g_wrActorAt.begin(), g_wrActorAt.end());
+			}
+			std::vector<GuestAddress> q(0x200);
+			for (const auto& [m, actor] : actors) {
+				if (SafeCopy(q.data(), g_base + actor, 0x1000))
+					for (std::size_t k = 0; k < 0x200; ++k) if (q[k] == user) { log::Info("world replay: '{}' user 0x{:x} = [actor + 0x{:x}] of {}", name, user, k * 8, ModelName(m)); return; }
+				const auto comps = Rd<GuestAddress>(actor + 624);
+				if (!comps || !SafeCopy(q.data(), g_base + comps, 0x400)) continue;
+				std::array<GuestAddress, 0x80> c{};
+				std::copy_n(q.begin(), 0x80, c.begin());
+				for (std::size_t k = 0; k < 0x80; ++k) {
+					if (c[k] == user) { log::Info("world replay: '{}' user 0x{:x} = [comps + 0x{:x}] of {}", name, user, k * 8, ModelName(m)); return; }
+					if (c[k] < 0x100000000ULL || c[k] >= kGuestSize || !SafeCopy(q.data(), g_base + c[k], 0x400)) continue;
+					for (std::size_t j = 0; j < 0x80; ++j) if (q[j] == user) { log::Info("world replay: '{}' user 0x{:x} = [[comps + 0x{:x}] + 0x{:x}] of {}", name, user, k * 8, j * 8, ModelName(m)); return; }
+				}
+			}
+			log::Info("world replay: '{}' user 0x{:x}: no owner found in {} actors", name, user, actors.size());
+		}
+		void HkKeyEmit(void* context)
+		{
+			const auto* x = static_cast<const GuestAddress*>(context);
+			WrEmit e;
+			for (int k = 0; k < 4; ++k) e.a[k] = x[k];
+			const bool rec = !t_inXEmit && !t_replayEmit && g_wrState.load(std::memory_order_relaxed) == 1;
+			if (rec) {
+				e.kind = 1, e.namePtr = e.a[1], e.v0 = Rd<GuestAddress>(e.a[0]);
+				if (e.a[2]) SafeCopy(e.blob, g_base + e.a[2], sizeof e.blob);
+				if (WrBlobOnStack(e.blob, sizeof e.blob, x[31])) e.flags |= 1;
+			}
+			const int before = t_effectCreates;
+			++t_inKEmit;
+			g_kEmit(context);
+			--t_inKEmit;
+			if (!rec || t_effectCreates == before) return;
+			e.t = static_cast<float>(WrNow() - g_wrT0);
+			const auto n = WrProbeStr(e.namePtr);
+			GuestAddress ownerActor = 0;
+			e.ownerSkel = WrEmitOwner(e.a[0], e.kind, &ownerActor);
+			if (e.ownerSkel && !(e.flags & 1)) WrFindPaths(e, e.a[0], ownerActor);
+			std::memcpy(e.name, n.data(), std::min(n.size(), sizeof e.name - 1));
+			if (WrUiEffect(e.name)) return;
+			std::scoped_lock l(g_wrEmitMutex);
+			if (g_wrEmits.size() < 200000) g_wrEmits.push_back(e);
+		}
+		// the common create below both emits (guest f_80460630: x0 user, x1 event handle, x2 optional out handle, x3 optional callback),
+		// also called directly by actors' own code: a Deku Nut's flash (Flash_00), cut grass (Foliage_AdditionalBreak), most likely a
+		// bomb's explosion (lab wr86 / wr96). Kept when it made an effect and was not inside one of the two emits above. kind 2.
+		void HkCEmit(void* context)
+		{
+			const auto* x = static_cast<const GuestAddress*>(context);
+			WrEmit e;
+			for (int k = 0; k < 4; ++k) e.a[k] = x[k];
+			const bool rec = !t_inXEmit && !t_inKEmit && !t_replayEmit && g_wrState.load(std::memory_order_relaxed) == 1;
+			if (rec) {
+				e.kind = 2, e.v0 = Rd<GuestAddress>(e.a[0]);
+				if (e.a[1] < 0x80000000ULL || e.a[1] + sizeof e.blob > kGuestSize) e.a[1] = 0;  // (not always a pointer: 0x24f once)
+				if (e.a[1]) SafeCopy(e.blob, g_base + e.a[1], sizeof e.blob);
+				if (WrBlobOnStack(e.blob, sizeof e.blob, x[31])) e.flags |= 1;
+				e.namePtr = e.a[1] ? Rd<GuestAddress>(e.a[1]) : 0;
+			}
+			const int before = t_effectCreates;
+			g_cEmit(context);
+			if (!rec || t_effectCreates == before || !e.a[1] || !e.namePtr) return;
+			e.t = static_cast<float>(WrNow() - g_wrT0);
+			GuestAddress ownerActor = 0;
+			e.ownerSkel = WrEmitOwner(e.a[0], 1, &ownerActor);
+			if (!e.ownerSkel) e.ownerSkel = WrEmitOwner(e.a[0], 0, &ownerActor);
+			if (e.ownerSkel && !(e.flags & 1)) WrFindPaths(e, e.a[0], ownerActor);
+			std::snprintf(e.name, sizeof e.name, "create 0x%llx", static_cast<unsigned long long>(e.namePtr));
+			if (WrUiEffect(e.name)) return;
+			std::scoped_lock l(g_wrEmitMutex);
+			if (g_wrEmits.size() < 200000) g_wrEmits.push_back(e);
+		}
+		void WrInstallEffectHooks()
+		{
+			int expected = 0;
+			if (!g_effHookState.compare_exchange_strong(expected, 1)) return;
+			auto* exe = GetModuleHandleW(nullptr);
+			auto* create = ModuleSymbol(exe, "f_8012dae0", false);
+			auto* emit = ModuleSymbol(exe, "f_8045fd50", false);
+			const bool ok = create && emit && MH_CreateHook(create, reinterpret_cast<void*>(&HkEffCreate), reinterpret_cast<void**>(&g_effCreate)) == MH_OK
+				&& MH_CreateHook(emit, reinterpret_cast<void*>(&HkXEmit), reinterpret_cast<void**>(&g_xEmit)) == MH_OK && MH_EnableHook(create) == MH_OK && MH_EnableHook(emit) == MH_OK;
+			if (ok) log::Info("world replay: effect emits hooked (effects are recorded)");
+			else log::Info("world replay: no effect emit functions in this build: effects are not recorded");
+			if (!ok) g_xEmit = nullptr;
+			else if (auto* key = ModuleSymbol(exe, "f_80460170", false); key && MH_CreateHook(key, reinterpret_cast<void*>(&HkKeyEmit), reinterpret_cast<void**>(&g_kEmit)) == MH_OK && MH_EnableHook(key) == MH_OK)
+				log::Info("world replay: keyword effect emits hooked too");
+			if (g_xEmit) if (auto* ce = ModuleSymbol(exe, "f_80460630", false); ce && MH_CreateHook(ce, reinterpret_cast<void*>(&HkCEmit), reinterpret_cast<void**>(&g_cEmit)) == MH_OK && MH_EnableHook(ce) == MH_OK)
+				log::Info("world replay: direct effect creates hooked too");
+			g_effHookState = 2;
+		}
+		void WrSaveEmits(const std::filesystem::path& take)
+		{
+			std::vector<WrEmit> list;
+			{
+				std::scoped_lock l(g_wrEmitMutex);
+				list = g_wrEmits;
+			}
+			auto f = take;
+			f.replace_extension(L".emits");
+			std::error_code ec;
+			if (list.empty()) { std::filesystem::remove(f, ec); return; }
+			std::ofstream o(f, std::ios::binary);
+			const std::uint32_t magic = 0x374d4550, count = static_cast<std::uint32_t>(list.size());  // "PEM7": WrEmit with paths (0x354d4550: WrEmitV1)
+			const std::uint64_t token = WrSessionToken(g_wrRecGen);
+			o.write(reinterpret_cast<const char*>(&magic), 4), o.write(reinterpret_cast<const char*>(&count), 4), o.write(reinterpret_cast<const char*>(&token), 8);
+			o.write(reinterpret_cast<const char*>(list.data()), static_cast<std::streamsize>(list.size() * sizeof(WrEmit)));
+			std::map<std::string, int> names;
+			std::size_t movable = 0;
+			for (const auto& e : list) ++names[e.name], movable += (e.flags & 2) ? 1 : 0;
+			std::string sum;
+			for (const auto& [n, k] : names) sum += std::format(" {} x{}", n.empty() ? "?" : n, k);
+			log::Info("world replay: {} effect emits saved ({} can play in another session):{}", list.size(), movable, sum);
+		}
+		// a take's .emits: both layouts (0x354d4550 = WrEmitV1, without paths: those never play in another session)
+		bool WrReadEmits(const std::filesystem::path& take, std::vector<WrEmit>& a_list, std::uint64_t& a_token)
+		{
+			auto f = take;
+			f.replace_extension(L".emits");
+			std::ifstream in(f, std::ios::binary);
+			std::uint32_t magic = 0, count = 0;
+			if (!in || !in.read(reinterpret_cast<char*>(&magic), 4) || !in.read(reinterpret_cast<char*>(&count), 4) || !in.read(reinterpret_cast<char*>(&a_token), 8) || count >= 200000) return false;
+			if (magic == 0x374d4550) {
+				a_list.resize(count);
+				if (!in.read(reinterpret_cast<char*>(a_list.data()), static_cast<std::streamsize>(count * sizeof(WrEmit)))) { a_list.clear(); return false; }
+				return true;
+			}
+			if (magic != 0x354d4550) return false;
+			std::vector<WrEmitV1> old(count);
+			if (!in.read(reinterpret_cast<char*>(old.data()), static_cast<std::streamsize>(count * sizeof(WrEmitV1)))) return false;
+			a_list.resize(count);
+			for (std::size_t i = 0; i < count; ++i) static_cast<WrEmitV1&>(a_list[i]) = old[i], a_list[i].flags &= ~2U;
+			return true;
+		}
+		bool g_wrEmitsSame = true;  // the open take's effects were recorded in this session and map visit (else only translated ones play)
+		// keep only the emits that can be translated (another session, a map load, a reload): call with g_wrEmitMutex held
+		void WrEmitsToTranslated(const char* a_why)
+		{
+			const auto had = g_wrEmits.size();
+			std::erase_if(g_wrEmits, [](const WrEmit& e) { return !(e.flags & 2) || !e.ownerSkel; });
+			if (had) log::Info("world replay: {}: {} of the take's {} effects can still play (found again on the live actors)", a_why, g_wrEmits.size(), had);
+			g_wrEmitsSame = false, g_wrEmitNext = 0, g_wrEmitLastT = -1;
+		}
+		void WrLoadEmits(const std::filesystem::path& take)
+		{
+			std::vector<WrEmit> list;
+			std::uint64_t token = 0;
+			WrReadEmits(take, list, token);
+			std::scoped_lock l(g_wrEmitMutex);
+			g_wrEmits = std::move(list);
+			g_wrEmitNext = 0, g_wrEmitLastT = -1, g_wrEmitsSame = true;
+			g_wrEmitsGen = g_wrMapGen.load();
+			if (!g_wrEmits.empty() && token != WrSessionToken(g_wrMapGen.load())) WrEmitsToTranslated("recorded in another game session or before a map load");
+		}
+		// from Link's update (a live guest context): fire the take's effects whose time came since the last update
+		constexpr GuestAddress kEmitScratch = 0x7000000000ULL + 0x80000ULL;  // one page past the scene / bind workspaces
+		int g_emitPage = 0;
+		bool WrEmitScratchReady()
+		{
+			if (g_emitPage) return g_emitPage > 0;
+			auto* page = g_base + kEmitScratch;
+			MEMORY_BASIC_INFORMATION region{};
+			g_emitPage = -1;
+			if (VirtualQuery(page, &region, sizeof region) && region.AllocationBase == g_base && (region.State == MEM_RESERVE || (region.State == MEM_COMMIT && (region.Protect & PAGE_READWRITE))))
+				g_emitPage = VirtualAlloc(page, 4096, MEM_COMMIT, PAGE_READWRITE) == page ? 1 : -1;
+			if (g_emitPage < 0) log::Info("world replay: no scratch page for effects (state {:#x})", region.State);
+			return g_emitPage > 0;
+		}
+		std::atomic<std::uint64_t> g_wrEmitCalls{ 0 };
+		void WrPlayEmits(void* context)
+		{
+			g_wrEmitCalls.fetch_add(1, std::memory_order_relaxed);
+			if (g_wrState.load(std::memory_order_relaxed) != 2 || !g_xEmit || !g_wrEffects.load(std::memory_order_relaxed)) { g_wrEmitLastT = -1; return; }
+			const double T = g_wrPlayT.load(std::memory_order_relaxed);
+			std::vector<WrEmit> fire;
+			{
+				std::scoped_lock l(g_wrEmitMutex);
+				if (g_wrEmits.empty()) return;
+				if (g_wrEmitLastT < 0 || T < g_wrEmitLastT - 1e-4 || T > g_wrEmitLastT + 0.5) {  // start, loop, seek: from here on
+					static std::atomic<int> jumps{ 0 };
+					if (g_wrEmitLastT >= 0 && jumps.fetch_add(1) < 12) log::Info("world replay: effects pick up again at {:.2f} s (last at {:.2f} s)", T, g_wrEmitLastT);
+					g_wrEmitNext = static_cast<std::size_t>(std::lower_bound(g_wrEmits.begin(), g_wrEmits.end(), T, [](const WrEmit& e, double t) { return e.t < t; }) - g_wrEmits.begin());
+					g_wrEmitLastT = T;
+					return;
+				}
+				while (g_wrEmitNext < g_wrEmits.size() && g_wrEmits[g_wrEmitNext].t <= T && fire.size() < 32) fire.push_back(g_wrEmits[g_wrEmitNext++]);
+				g_wrEmitLastT = T;
+			}
+			static std::mutex fireLock;  // (one scratch page: one firing thread at a time)
+			std::scoped_lock fl(fireLock);
+			for (const auto& ev : fire) {
+				if (!WrEmitScratchReady() || WrUiEffect(ev.name)) continue;  // (also takes recorded before the UI filter)
+				if (ev.flags & 1) {
+					if (g_wrEmitSkipped.fetch_add(1) < 12) log::Info("world replay: effect '{}' at {:.2f} s skipped: its arguments were on the recording thread's stack", ev.name, ev.t);
+					continue;
+				}
+				// a direct create (kind 2) only in the session that recorded it: its block was not made by the emit calls the pointer search
+				// understands, and one fired in a new game session crashed the user's game (2026-12-06, 'create 0x7fd2b6cd70' at 7.39 s
+				// of his take: read of guest address 0 in longshot-game.exe+0x904895B)
+				if (ev.kind == 2 && !g_wrEmitsSame) {
+					if (g_wrEmitSkipped.fetch_add(1) < 12) log::Info("world replay: effect '{}' at {:.2f} s skipped: a direct create from another game session", ev.name, ev.t);
+					continue;
+				}
+				// the owner's track drawn by a live actor (also a stand-in for a killed enemy): its user now
+				WrEmit e = ev;
+				bool translated = false;
+				static std::atomic<int> seen{ 0 };
+				if (seen.fetch_add(1) < 24) log::Info("world replay: effect '{}' at {:.2f} s is due (flags {}, same session {})", e.name, e.t, e.flags, g_wrEmitsSame);
+				if (e.flags & 2) {
+					// the block's pointers found again from that actor (works in any session)
+					GuestAddress actor = 0;
+					AcquireSRWLockShared(&g_wrLock);
+					int track = -1;
+					for (std::size_t i = 0; i < g_wrTracks.size(); ++i) if (g_wrTracks[i].skel == e.ownerSkel) { track = static_cast<int>(i); break; }
+					if (track >= 0) for (const auto& [skel, b] : g_wrBind) if (b.track == track && b.actor) { actor = b.actor; break; }
+					ReleaseSRWLockShared(&g_wrLock);
+					GuestAddress user = WrUserOf(actor, e.kind == 2 ? 1 : e.kind);
+					if (e.kind == 2 && (!user || Rd<GuestAddress>(user) != e.v0)) user = WrUserOf(actor, 0);
+					std::vector<std::pair<GuestAddress, GuestAddress>> alts;
+					if (track >= 0 && user) {
+						std::string name;
+						AcquireSRWLockShared(&g_wrLock);
+						if (track < static_cast<int>(g_wrTracks.size())) name = g_wrTracks[track].name;
+						ReleaseSRWLockShared(&g_wrLock);
+						std::scoped_lock ml(g_wrModelMutex);
+						for (const auto& [m, a] : g_wrActorAt)
+							if (a != actor && alts.size() < 8 && ModelName(m) == name) if (const auto u = WrUserOf(a, e.kind == 2 ? 1 : e.kind); u && Rd<GuestAddress>(u) == e.v0) alts.emplace_back(u, a);
+					}
+					if (user && Rd<GuestAddress>(user) == e.v0 && WrTranslate(e, user, actor, alts)) {
+						if (user != e.a[0] && g_wrEmitMoved.fetch_add(1) < 12) log::Info("world replay: effect '{}' at {:.2f} s goes to the actor drawing it now (pointers found again)", e.name, e.t);
+						e.a[0] = user, translated = true;
+					}
+					else {
+						if (!g_wrEmitsSame && g_wrEmitSkipped.fetch_add(1) < 12) log::Info("world replay: effect '{}' at {:.2f} s skipped: {} (user {}, slot {})", e.name, e.t, actor ? "its pointers were not found on the actor drawing it" : "no live actor draws its owner now", user ? (Rd<GuestAddress>(user) == e.v0 ? "ok" : "other kind") : "none", t_trFail);
+						e = ev;  // (same session: as recorded, below)
+					}
+					}
+					if (!translated && !g_wrEmitsSame) continue;
+					if (!translated && e.ownerSkel) {
+					GuestAddress actor = 0;
+					AcquireSRWLockShared(&g_wrLock);
+					int track = -1;
+					for (std::size_t i = 0; i < g_wrTracks.size(); ++i) if (g_wrTracks[i].skel == e.ownerSkel) { track = static_cast<int>(i); break; }
+					if (track >= 0) for (const auto& [skel, b] : g_wrBind) if (b.track == track && b.actor) { actor = b.actor; break; }
+					ReleaseSRWLockShared(&g_wrLock);
+					GuestAddress user = WrUserOf(actor, e.kind == 2 ? 1 : e.kind);
+					if (e.kind == 2 && (!user || Rd<GuestAddress>(user) != e.v0)) user = WrUserOf(actor, 0);
+					if (user && user != e.a[0] && Rd<GuestAddress>(user) == e.v0) {
+						e.a[0] = user;
+						if (g_wrEmitMoved.fetch_add(1) < 12) log::Info("world replay: effect '{}' at {:.2f} s goes to the actor drawing it now", e.name, e.t);
+					}
+				}
+				// the actor may be gone (a killed enemy): fire only while the same kind of object is still there
+				const auto u = e.kind == 0 ? Rd<GuestAddress>(e.a[0] + 112) : 0;
+				if (!e.v0 || Rd<GuestAddress>(e.a[0]) != e.v0 || (e.kind == 0 && e.v1 && (!u || Rd<GuestAddress>(u) != e.v1)) || (e.kind == 1 && !g_kEmit) || (e.kind == 2 && !g_cEmit)) {
+					if (g_wrEmitSkipped.fetch_add(1) < 12) log::Info("world replay: effect '{}' at {:.2f} s skipped: its actor is gone", e.name, e.t);
+					continue;
+				}
+				std::array<std::uint8_t, kGuestContextSize> saved;
+				std::memcpy(saved.data(), context, saved.size());
+				auto* r = static_cast<GuestAddress*>(context);
+				for (int k = 0; k < 4; ++k) r[k] = e.a[k];
+				Wr(kEmitScratch, e.namePtr);
+				SafeCopy(g_base + kEmitScratch + 16, e.blob, sizeof e.blob);
+				r[1] = e.kind == 1 ? e.namePtr : kEmitScratch;
+				r[2] = e.a[2] ? kEmitScratch + 16 : 0;
+				if (e.kind == 2) r[1] = kEmitScratch + 16, r[2] = 0, r[3] = 0;  // (the event handle copied; no out handle, no callback)
+				t_replayEmit = true;
+				const int before = t_effectCreates;
+				(e.kind == 1 ? g_kEmit : e.kind == 2 ? g_cEmit : g_xEmit)(context);
+				const int made = t_effectCreates - before;
+				t_replayEmit = false;
+				std::memcpy(context, saved.data(), saved.size());
+				if (g_wrEmitFired.fetch_add(1) < 12) log::Info("world replay: effect '{}' fired again at {:.2f} s ({} effect created by the game)", e.name, e.t, made);
+			}
+		}
+		GuestFunction            g_bindCalc = nullptr;
+		std::atomic<int>         g_bindCalcState{ 0 };
+		std::atomic<std::uint64_t> g_bindCalls{ 0 }, g_bindHits{ 0 };
+		// an item's recorded model matrix into a live model (12 floats at +0x44, translation at +0x68). Only a sword-like item keeps a
+		// rotation there: for a bomb the first 9 are zeros and other values (lab wr67), and writing them made it vanish. Then only the
+		// translation is written.
+		// an item that jumps between two samples (the sword from the sheath to the hand in one frame) is not blended: halfway it hung in
+		// the air beside Link, lab wr83. More than 30 cm between samples under 0.25 s apart (ESTIMATE; Link running moves 5 cm a sample).
+		bool WrItemJump(const WrTrack& tr, const float* a, const float* c)
+		{
+			if (!a || !c || !WrIsItem(tr.name)) return false;
+			const auto oa = WrOrigin(tr, a), oc = WrOrigin(tr, c);
+			float d = 0;
+			for (int k = 0; k < 3; ++k) {
+				const float x = a[12 + k] + (std::isfinite(oa[k]) ? oa[k] : 0.0F), y = c[12 + k] + (std::isfinite(oc[k]) ? oc[k] : 0.0F);
+				d += (x - y) * (x - y);
+			}
+			return d > 0.09F;
+		}
+		void WrWriteItemModel(GuestAddress model, const float* m12)
+		{
+			bool rot = true;
+			for (int c = 0; c < 3 && rot; ++c) {
+				const float l = m12[c * 3] * m12[c * 3] + m12[c * 3 + 1] * m12[c * 3 + 1] + m12[c * 3 + 2] * m12[c * 3 + 2];
+				rot = std::isfinite(l) && l > 0.25F && l < 4.0F;
+			}
+			if (rot) SafeCopy(g_base + model + 0x44, m12, 48);
+			else if (std::isfinite(m12[9]) && std::isfinite(m12[10]) && std::isfinite(m12[11])) SafeCopy(g_base + model + 0x68, m12 + 9, 12);
+		}
+		// playing, once a frame on the game thread: every item drawn from the take (a thrown bomb, a dropped arrow) gets its recorded
+		// model matrix, also in frames the game does not solve it (an item is drawn from its model matrix, lab wr39; a bomb stand-in
+		// the game was not animating stayed where it was spawned, the user 2026-12-04 "bomb just spawns on the ground")
+		std::atomic<std::uint64_t> g_wrItemDrives{ 0 };
+
+		std::atomic<bool>          g_wrDriveJoints{ true };
+		// playing, once a frame on the game thread (from the bind-calc hook): every enemy and every thrown / held item drawn from the take
+		// gets its recorded world joints (and an item its model data), also in frames the game does not solve it. Stand-in monsters are
+		// held still by the monster hold (their AI killed them, fought and died while the replay was paused, the user 2026-12-04), so
+		// they are never solved: this is what draws them. Before / after their moment they are folded (an item: 600 m down).
+		void WrDriveItems(int a_caller)
+		{
+			// (two callers, each once a frame: any solve, and the held-item calc, which runs late in the frame but only now and then while
+			// the live Link is off the game's camera: the carried bomb then stayed where its stand-in was spawned, lab wr81)
+			static std::atomic<std::uint64_t> lastAt[3]{};
+			auto& last = lastAt[std::clamp(a_caller, 0, 2)];
+			const auto now = static_cast<std::uint64_t>(WrNow() * 1000.0);
+			WrFoldGear();  // (every call: the game may have solved the live sword again since)
+			if (!g_wrDriveItems.load(std::memory_order_relaxed) || now - last.load(std::memory_order_relaxed) < 4) return;  // (about once a frame)
+			last = now;
+			if (!TryAcquireSRWLockShared(&g_wrLock)) return;
+			const double T = g_wrPlayT.load(std::memory_order_relaxed);
+			thread_local std::vector<float> jo;
+			for (const auto& [skel, b] : g_wrBind) {
+				if (b.track < 0 || !b.model || static_cast<std::size_t>(b.track) >= g_wrTracks.size()) continue;
+				const auto& tr = g_wrTracks[static_cast<std::size_t>(b.track)];
+				// (every character too, Link included: the game only solves what its camera sees, judged from where the character
+				// really is; the live Link stood 130 m away in the lab and was solved now and then, so the replayed one froze and
+				// vanished between, lab wr77)
+				const bool item = WrIsItem(tr.name), enemy = !item;
+				if (WrIsLoot(tr.name) || tr.count == 0 || tr.count > 1024) continue;
+				if (Rd<GuestAddress>(b.model) != 0x84c28cc8 || Rd<GuestAddress>(b.model + 248) != skel || Rd<std::uint16_t>(skel + 0x48) != tr.count) continue;
+				const auto world = Rd<GuestAddress>(skel + 32);
+				if (!world) continue;
+				const bool before = tr.t.empty() || T < std::max(tr.t.front(), tr.begin) - 0.05;
+				const bool after = !tr.t.empty() && T > std::min(tr.lastSeen, tr.end) + 0.25;
+				// (a character there now on its recorded path but with no joints recorded at this moment: drawn on the path, not folded)
+				std::array<float, 4> pathAt{};
+				const bool pathNow = enemy && !tr.pt.empty() && T >= tr.begin - 0.05 && T <= tr.end + 0.1 && WrTrackPlace(tr, T, pathAt);
+				if (pathNow && tr.t.empty()) {
+					// (the live actor itself on the path: the game then sees it where it is drawn, solves it and plays its own walk; drawn
+					// from one held pose it slid along frozen, and off the camera it was never solved at all)
+					if (g_wrMoveActors.load(std::memory_order_relaxed) && b.actor && Rd<GuestAddress>(b.actor) == 0x84b45e18) Wr(b.actor + 796, std::array<float, 3>{ pathAt[0], pathAt[1], pathAt[2] });
+					std::array<float, 4> have{};
+					std::scoped_lock bl(g_wrBaseMutex);
+					auto it = g_wrBase.find(skel);
+					if (it == g_wrBase.end() && b.actor && WrActorPlace(b.actor, have)) {
+						WrLiveBase nb;
+						nb.j.resize(tr.count * 16ULL), nb.have = have;
+						if (SafeCopy(nb.j.data(), g_base + world, 64ULL * tr.count) && SafeCopy(nb.sphere.data(), g_base + b.model + 0x68, 12)) it = g_wrBase.emplace(skel, std::move(nb)).first;
+					}
+					if (it != g_wrBase.end() && it->second.j.size() == tr.count * 16ULL) {
+						jo = it->second.j;
+						WrPathPose(jo.data(), tr.count, it->second.have, pathAt, Rd<std::array<float, 3>>(b.model + 0x2D0));
+						SafeCopy(g_base + world, jo.data(), 64ULL * tr.count);
+						if (g_wrSphere.load(std::memory_order_relaxed)) {
+							std::array<float, 3> c{};
+							for (int k = 0; k < 3; ++k) c[k] = it->second.sphere[k] + jo[12 + k] - it->second.j[12 + k];
+							Wr(b.model + 0x68, c);
+						}
+						g_wrItemDrives.fetch_add(1, std::memory_order_relaxed);
+					}
+					continue;
+				}
+				if (enemy && (before || after) && !pathNow) {  // not there now: folded, every joint shrunk to 1/10000 at its root (as WrPlayOne folds)
+					std::array<float, 3> root{};
+					if (!SafeCopy(root.data(), g_base + world + 48, 12)) continue;
+					jo.assign(tr.count * 16ULL, 0.0F);
+					for (std::uint32_t j = 0; j < tr.count; ++j) {
+						float* o = jo.data() + j * 16ULL;
+						o[0] = o[5] = o[10] = 1e-4F, o[15] = 1.0F;
+						o[12] = root[0], o[13] = root[1], o[14] = root[2];
+					}
+					SafeCopy(g_base + world, jo.data(), 64ULL * tr.count);
+					continue;
+				}
+				if ((after && !pathNow) || tr.t.empty()) continue;
+				auto ti = std::upper_bound(tr.t.begin(), tr.t.end(), static_cast<float>(T));
+				const std::size_t i = after ? tr.t.size() - 1 : ti == tr.t.begin() ? 0 : static_cast<std::size_t>(ti - tr.t.begin()) - 1;
+				const bool offPose = pathNow && (before || after);  // (before its first or after its last joints: that pose, moved along the path)
+				const float* a = WrData(tr, i);
+				if (!a) continue;
+				const float* c = !offPose && i + 1 < tr.t.size() && tr.t[i + 1] - tr.t[i] < 0.25F && T > tr.t[i] ? WrData(tr, i + 1) : nullptr;
+				if (WrItemJump(tr, a, c)) c = nullptr;
+				const float w = c ? std::clamp(static_cast<float>((T - tr.t[i]) / (tr.t[i + 1] - tr.t[i])), 0.0F, 1.0F) : 0.0F;
+				// a gap (off the game's camera in the take): its own recorded loop on the path, if it has one
+				if (enemy && pathNow && !c && (offPose || (i + 1 < tr.t.size() && tr.t[i + 1] - tr.t[i] >= 0.5F && T - tr.t[i] >= 0.25 && WrData(tr, i + 1) && std::memcmp(a, WrData(tr, i + 1), 64ULL * tr.count) != 0))) {
+					std::array<float, 3> ctr{};
+					if (WrLoopPose(tr, T, pathAt, Rd<std::array<float, 3>>(b.model + 0x2D0), jo, ctr)) {
+						SafeCopy(g_base + world, jo.data(), 64ULL * tr.count);
+						if (g_wrSphere.load(std::memory_order_relaxed) && std::isfinite(ctr[0]) && ModelName(b.model) == tr.name) Wr(b.model + 0x68, ctr);
+						g_wrLoopWrites.fetch_add(1, std::memory_order_relaxed);
+						continue;
+					}
+				}
+				// otherwise the last pose, moved along the recorded path
+				std::array<float, 3> shift{};
+				if (!c && (offPose || (i + 1 < tr.t.size() && tr.t[i + 1] - tr.t[i] >= 0.5F))) {
+					std::array<float, 4> p0{}, p1{};
+					if (WrTrackPlace(tr, tr.t[i], p0) && WrTrackPlace(tr, T, p1)) for (int k = 0; k < 3; ++k) shift[k] = p1[k] - p0[k];
+				}
+				if (item && std::isfinite(a[tr.count * 16ULL])) {
+					std::array<float, 12> mm{};
+					const float* am = a + tr.count * 16ULL + 1;
+					const float* cm = c && std::isfinite(c[tr.count * 16ULL]) ? c + tr.count * 16ULL + 1 : nullptr;
+					for (int k = 0; k < 12; ++k) mm[k] = cm ? am[k] + (cm[k] - am[k]) * w : am[k];
+					// (a stand-in spawned ahead of its moment waits out of sight: 600 m down, as Hide Link; a bomb lay on the ground by
+					// Link before he pulled it, the user 2026-12-04)
+					if (before) mm[10] -= 600.0F;
+					if (ModelName(b.model) == tr.name) {
+						WrWriteItemModel(b.model, mm.data());
+						// (the culling radius at +0x74 is not in the take; a driven bomb stand-in read 0 there and was never drawn, lab wr82:
+						// the last good one is kept, else 1 m, ESTIMATE)
+						static std::mutex rm;
+						static std::unordered_map<GuestAddress, float> radius;
+						const float r = Rd<float>(b.model + 0x74);
+						std::scoped_lock rl(rm);
+						if (std::isfinite(r) && r > 0.05F && r < 50.0F) radius[b.model] = r;
+						else Wr(b.model + 0x74, radius.contains(b.model) ? radius[b.model] : 1.0F);
+					}
+				}
+				// the joints: a bomb's mesh follows its world joints, which its physics sets again after each solve (lab wr69)
+				if (!g_wrDriveJoints.load(std::memory_order_relaxed)) continue;
+				jo.assign(tr.count * 16ULL, 0.0F);
+				std::array<float, 3> d{};
+				const auto ro = WrOrigin(tr, a);
+				const auto nowOff = Rd<std::array<float, 3>>(b.model + 0x2D0);
+				if (std::isfinite(ro[0])) for (int k = 0; k < 3; ++k) d[k] = ro[k] - nowOff[k];
+				for (std::uint32_t j = 0; j < tr.count; ++j) {
+					float* o = jo.data() + j * 16ULL;
+					const float* x = a + j * 16ULL;
+					const float* y = c ? c + j * 16ULL : nullptr;
+					for (int k = 0; k < 16; ++k) o[k] = y ? x[k] + (y[k] - x[k]) * w : x[k];
+					for (int k = 0; k < 3; ++k) o[12 + k] += d[k] + shift[k] - (before && item && k == 1 ? 600.0F : 0.0F);
+				}
+				SafeCopy(g_base + world, jo.data(), 64ULL * tr.count);
+				// (a held enemy is never solved: its culling sphere stays where it was spawned unless put on the drawn place, lab wr76)
+				if (enemy && g_wrSphere.load(std::memory_order_relaxed) && std::isfinite(a[tr.count * 16ULL]) && ModelName(b.model) == tr.name) {
+					const float* am = a + tr.count * 16ULL + 10;
+					const float* cm = c && std::isfinite(c[tr.count * 16ULL]) ? c + tr.count * 16ULL + 10 : nullptr;
+					std::array<float, 3> centre{};
+					for (int k = 0; k < 3; ++k) centre[k] = (cm ? am[k] + (cm[k] - am[k]) * w : am[k]) + shift[k];
+					if (std::isfinite(centre[0]) && std::isfinite(centre[1]) && std::isfinite(centre[2])) Wr(b.model + 0x68, centre);
+				}
+				g_wrItemDrives.fetch_add(1, std::memory_order_relaxed);
+			}
+			ReleaseSRWLockShared(&g_wrLock);
+		}
+		void HkBindCalc(void* context)
+		{
+			const auto bind = static_cast<const GuestAddress*>(context)[0];
+			g_bindCalc(context);
+			if (g_wrState.load(std::memory_order_relaxed) == 2) WrPlayEmits(context), WrDriveItems();  // (runs every frame on the game thread with a live context: Link's own update is skipped while the free camera is up)
+			// a held thing the take draws with its own copy (the live Link's own sword): this calc puts it in his hand in world space, so the
+			// hide offset does not move it (it hung beside the replayed Link, lab wr138 / wr139). Folded right after it: every joint
+			// shrunk to 1/10000 at its root
+			if (g_wrState.load(std::memory_order_relaxed) == 2) {
+				GuestAddress hm = 0;
+				{
+					std::scoped_lock l(g_wrModelMutex);
+					if (const auto it = g_wrBindModel.find(bind); it != g_wrBindModel.end()) hm = it->second;
+				}
+				bool hide = false;
+				if (hm) {
+					std::unique_lock l(g_wrLootMutex, std::try_to_lock);
+					hide = l.owns_lock() && g_wrLootHide.contains(hm);
+				}
+				if (hide && Rd<GuestAddress>(hm) == 0x84c28cc8) {
+					const auto skel = Rd<GuestAddress>(hm + 248);
+					const auto world = skel ? Rd<GuestAddress>(skel + 32) : 0;
+					const std::uint32_t count = skel ? Rd<std::uint16_t>(skel + 0x48) : 0;
+					std::array<float, 3> root{};
+					if (world && count && count <= 64 && SafeCopy(root.data(), g_base + world + 48, 12)) {
+						std::array<float, 16> o{};
+						o[0] = o[5] = o[10] = 1e-4F, o[15] = 1.0F;
+						o[12] = root[0], o[13] = root[1], o[14] = root[2];
+						for (std::uint32_t j = 0; j < count; ++j) SafeCopy(g_base + world + 64ULL * j, o.data(), 64);
+					}
+				}
+			}
+			if (!g_wrState.load(std::memory_order_relaxed) || !g_wrBindItems.load(std::memory_order_relaxed)) return;
+			g_bindCalls.fetch_add(1, std::memory_order_relaxed);
+			GuestAddress model = 0;
+			{
+				std::scoped_lock l(g_wrModelMutex);
+				if (const auto it = g_wrBindModel.find(bind); it != g_wrBindModel.end()) model = it->second;
+			}
+			if (!model || Rd<GuestAddress>(model) != 0x84c28cc8) return;
+			const auto skel = Rd<GuestAddress>(model + 248);
+			if (!skel) return;
+			g_bindHits.fetch_add(1, std::memory_order_relaxed);
+			WrPost(skel, 0, 0);
+		}
+		void WrInstallBindHook()
+		{
+			int expected = 0;
+			if (!g_bindCalcState.compare_exchange_strong(expected, 1)) return;
+			if (auto* fn = ModuleSymbol(GetModuleHandleW(nullptr), "f_83b3dea0", false);
+				fn && MH_CreateHook(fn, reinterpret_cast<void*>(&HkBindCalc), reinterpret_cast<void**>(&g_bindCalc)) == MH_OK && MH_EnableHook(fn) == MH_OK)
+				log::Info("world replay: model bind calc hooked at {} (held items are recorded)", static_cast<void*>(fn));
+			else
+				g_bindCalc = nullptr, log::Info("world replay: no model bind calc in this build: held items are not recorded");
+			g_bindCalcState = 2;
+		}
+		struct WrScope
+		{
+			GuestAddress  skeleton;
+			std::uint32_t first, last;
+			WrScope(GuestAddress s, std::uint32_t f, std::uint32_t l) : skeleton(s), first(f), last(l) {}
+			void After() { WrPost(skeleton, first, last); }
+		};
+
+		// lab: who calls the solvers (hk wr solvechain <n>): the guest frame chain, to find where off-camera characters are skipped
+		std::atomic<int> g_solveChain{ 0 };
+		void WrLogSolveChain(int which, const GuestAddress* x)
+		{
+			if (g_solveChain.load(std::memory_order_relaxed) <= 0 || g_solveChain.fetch_sub(1) <= 0) return;
+			std::string stack;
+			for (GuestAddress fp = x[29], k = 0; k < 10 && fp > 0x1000 && fp < kGuestSize; ++k) {
+				const auto ret = Rd<GuestAddress>(fp + 8);
+				if (!ret) break;
+				stack += std::format(" 0x{:x}", ret);
+				fp = Rd<GuestAddress>(fp);
+			}
+			const auto m = WrFindModel(x[0]);
+			log::Info("solvechain {}: skel 0x{:x} '{}' lr 0x{:x} stack{}", which, x[0], m ? ModelName(m) : std::string(), x[30], stack);
+		}
 		void CalculateSceneJoints(void* context)
 		{
 			const auto* args = static_cast<const GuestAddress*>(context);
+			WrLogSolveChain(0, args);
+			WrScope wr(args[0], static_cast<std::uint32_t>(args[1]), static_cast<std::uint32_t>(args[2]));
 			SolveSceneJoints(context, g_calculateJoints, static_cast<std::uint32_t>(args[1]), static_cast<std::uint32_t>(args[2]), 0);
-		}
+			wr.After();
+			// the take's effects also from here: the held-item calc that fires them runs only while the live Link's actor is on the game's
+			// camera, and the follow camera looks at the replayed Link (lab wr147: gaps of 2-6 s, the effects in them lost)
+			if (g_wrState.load(std::memory_order_relaxed) == 2) WrPlayEmits(context);
+			}
 		// The other solvers. Three take (skeleton, parent matrix) and solve every joint; the fourth takes a range like the
 		// first one and is also called by the third, so a call from inside another hooked solver is passed through.
 		std::array<GuestFunction, 4> g_otherSolvers{};
@@ -4655,14 +6276,60 @@ namespace pm::hookshot
 		template <std::size_t Which> void OtherSolver(void* context)
 		{
 			const auto original = g_otherSolvers[Which];
-			if (t_inSolver || !g_sceneJointEdits.load(std::memory_order_relaxed)) { original(context); return; }
+			if (!t_inSolver) WrLogSolveChain(static_cast<int>(Which) + 1, static_cast<const GuestAddress*>(context));
+			if (t_inSolver || (!g_sceneJointEdits.load(std::memory_order_relaxed) && !g_wrState.load(std::memory_order_relaxed))) { original(context); return; }
 			const auto* args = static_cast<const GuestAddress*>(context);
 			std::uint32_t first = 1, last = 0;
 			if (Which == 3) first = static_cast<std::uint32_t>(args[1]), last = static_cast<std::uint32_t>(args[2]);
 			else if (const auto resource = args[0] ? Rd<GuestAddress>(args[0]) : 0) last = Rd<std::uint16_t>(resource + 0x38);
 			++t_inSolver;
+			WrScope wr(args[0], first, last);
 			SolveSceneJoints(context, original, first, last, static_cast<int>(Which) + 1);
+			wr.After();
 			--t_inSolver;
+			if (g_wrState.load(std::memory_order_relaxed) == 2) WrPlayEmits(context);
+		}
+
+		// A detour for a function that starts with `sub rsp, imm32` (48 81 EC xx xx xx xx). MinHook decodes one instruction past
+		// the 5 bytes it overwrites and refuses AVX code there (its decoder has no VEX): Longshot 4.0's f_81500a80 is
+		// `sub rsp, 0x3c8; vmovaps ...`. The 7-byte instruction is copied into a trampoline that jumps back to target + 7; the
+		// target's first 8 bytes are replaced in one aligned store by a jmp to a relay (jmp [rip] hook) plus two nops.
+		bool HookSubRspEntry(void* a_target, void* a_hook, void** a_original)
+		{
+			auto* t = static_cast<std::uint8_t*>(a_target);
+			if (t[0] != 0x48 || t[1] != 0x81 || t[2] != 0xec || (reinterpret_cast<std::uintptr_t>(t) & 7) != 0) return false;
+			std::uint8_t* mem = nullptr;
+			const auto base = reinterpret_cast<std::uintptr_t>(t) & ~static_cast<std::uintptr_t>(0xffff);
+			for (std::uintptr_t d = 0x10000; d < 0x70000000 && !mem; d += 0x10000) {
+				if (base > d) mem = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(base - d), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+				if (!mem) mem = static_cast<std::uint8_t*>(VirtualAlloc(reinterpret_cast<void*>(base + d), 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE));
+			}
+			if (!mem) return false;
+			const auto put64 = [](std::uint8_t* at, std::uint64_t v) { std::memcpy(at, &v, 8); };
+			std::memcpy(mem, t, 7);  // sub rsp, imm32
+			mem[7] = 0xff, mem[8] = 0x25, mem[9] = mem[10] = mem[11] = mem[12] = 0;  // jmp [rip+0]
+			put64(mem + 13, reinterpret_cast<std::uint64_t>(t + 7));
+			std::uint8_t* relay = mem + 32;
+			relay[0] = 0xff, relay[1] = 0x25, relay[2] = relay[3] = relay[4] = relay[5] = 0;
+			put64(relay + 6, reinterpret_cast<std::uint64_t>(a_hook));
+			FlushInstructionCache(GetCurrentProcess(), mem, 64);
+			const std::int64_t rel = relay - (t + 5);
+			if (rel < INT32_MIN || rel > INT32_MAX) return false;
+			*a_original = mem;
+			std::uint8_t patch[8];
+			std::memcpy(patch, t, 8);
+			patch[0] = 0xe9;
+			const auto r32 = static_cast<std::int32_t>(rel);
+			std::memcpy(patch + 1, &r32, 4);
+			patch[5] = patch[6] = 0x90;  // (byte 7 is the next instruction's first byte, unchanged)
+			DWORD old = 0;
+			if (!VirtualProtect(t, 8, PAGE_EXECUTE_READWRITE, &old)) return false;
+			std::uint64_t word = 0;
+			std::memcpy(&word, patch, 8);
+			InterlockedExchange64(reinterpret_cast<volatile LONG64*>(t), static_cast<LONG64>(word));
+			VirtualProtect(t, 8, old, &old);
+			FlushInstructionCache(GetCurrentProcess(), t, 8);
+			return true;
 		}
 
 		bool InstallSceneJointHook()
@@ -4685,9 +6352,19 @@ namespace pm::hookshot
 				std::vector<void*> others;
 				for (std::size_t i = 0; i < std::size(list); ++i) {
 					const std::uint8_t entry[]{ 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, list[i].frame };
-					if (!HostCodeMatches(image, list[i].rva, entry)) continue;
+					if (!HostCodeMatches(image, list[i].rva, entry)) {
+						log::Info("Longshot: joint solver {} (rva 0x{:x}) not hooked: its code is not the expected one", i, list[i].rva);
+						continue;
+					}
 					auto* other = reinterpret_cast<void*>(SceneFunction(list[i].rva));
-					if (MH_CreateHook(other, reinterpret_cast<void*>(list[i].hook), reinterpret_cast<void**>(&g_otherSolvers[i])) != MH_OK) continue;
+					if (const auto st = MH_CreateHook(other, reinterpret_cast<void*>(list[i].hook), reinterpret_cast<void**>(&g_otherSolvers[i])); st != MH_OK) {
+						if (st == MH_ERROR_UNSUPPORTED_FUNCTION && HookSubRspEntry(other, reinterpret_cast<void*>(list[i].hook), reinterpret_cast<void**>(&g_otherSolvers[i]))) {
+							log::Info("Longshot: joint solver {} (rva 0x{:x}) hooked by photomode's own detour (its entry is followed by AVX code MinHook cannot copy)", i, list[i].rva);
+							continue;
+						}
+						log::Info("Longshot: joint solver {} (rva 0x{:x}) not hooked: MinHook {}", i, list[i].rva, static_cast<int>(st));
+						continue;
+					}
 					MH_QueueEnableHook(other);
 					others.push_back(other);
 				}
@@ -5961,11 +7638,14 @@ namespace pm::hookshot
 							// a spawned monster runs its own AI and walks off (the user 2026-11-29: "some enemies move around, bari being one of
 							// them ... dodongo spawns and moves but slides around ... enemies shouldnt move around"): put back where it was
 							// placed whenever it has moved 3 cm (as Link's height is). NOT verified in game.
-							const bool monster = asset.category == SceneCategory::Monster;
+							const bool monster = asset.category == SceneCategory::Monster && !slot.applied.replayStandIn;
+							// (a replay stand-in monster IS held: its AI fought and died while the replay was paused; the replay draws it
+							// every frame, WrDriveItems, so the hold no longer freezes it)
+							const bool holdIt = asset.category == SceneCategory::Monster;  // (a replay stand-in is drawn by the take: no hold, no put-back; the hold froze the whole replay in the user's Hyrule Field take, 2026-12-04)
 							// the monster hold starts once the monster is in the world, not at the request: held from the request, some
 							// never appeared (lab mon1 / fixes1: Dodongo only showed with the hold off; after a Ganon added while frozen
 							// nothing appeared at all)
-							if (monster && !g_monsterInWorld.exchange(true) && !g_monsterHoldOff.load())
+							if (holdIt && !g_monsterInWorld.exchange(true) && !g_monsterHoldOff.load())
 								log::Info("hookshot: a spawned monster is in the world: monster AI held (pause bit w1 0x4000)"), g_monsterSeen = GetTickCount64();
 							// an item held in a hand is placed by the hand, never raised like a character: on a Save State load a held sword
 							// (saved with holdHeight from a drag) took Link's gear models as its own and lifted them all; it vanished (the user
@@ -6323,15 +8003,80 @@ namespace pm::hookshot
 			if (hide && std::fabs(at[1] - her[1]) < 0.5F) Wr(record + 0x2a4, at[1] - drop);
 			else if (!hide && std::fabs(at[1] + drop - her[1]) < 0.5F) Wr(record + 0x2a4, at[1] + drop);
 		}
+		// While a take plays, the live Navi's glow is an effect record placed at her LIVE place every frame: it stayed glowing at the
+		// live Link's spot while the replayed Navi flew off with him (the user 2026-12-07). Moved to the recorded Navi's place, or
+		// 600 m down when the take has no Navi there now.
+		void WrPlaceNaviGlow(GuestAddress record)
+		{
+			std::array<float, 3> at{};
+			bool ok = false;
+			if (TryAcquireSRWLockShared(&g_wrLock)) {
+				const double T = g_wrPlayT.load(std::memory_order_relaxed);
+				std::size_t most = 0;
+				for (const auto& tr : g_wrTracks) {
+					std::array<float, 3> p{};
+					if (tr.name.starts_with("Npc_Navi") && T >= tr.begin && T <= tr.end && tr.t.size() >= most && WrTrackRoot(tr, T, p)) ok = true, most = tr.t.size(), at = p;
+				}
+				ReleaseSRWLockShared(&g_wrLock);
+			} else return;
+			if (!ok) {  // (from her live place, not from where the record is: this runs every frame)
+				const auto actor = g_naviActor;
+				if (!actor || Rd<GuestAddress>(actor) != 0x84b45e18) return;
+				at = Rd<std::array<float, 3>>(actor + 796);
+				at[1] -= g_naviDrop.load(std::memory_order_relaxed);
+			}
+			Wr(record + 0x2a0, at);
+		}
+		// once a present while a take plays: the game does not rewrite her glow then (her actor is not updated), so it stayed lit at
+		// the live Link's spot. A known record is moved only while it is still at her live place or where this put it last.
+		std::array<std::array<float, 3>, 4> g_wrNaviGlowAt{};
+		int g_wrGlowLog = 0;  // (test: hk wr glowlog <n>)
+		std::array<float, 3> g_wrGlowPt{};  // (test: hk wr glowat x y z: log effect records near that point instead)
+		void WrNaviGlowTick()
+		{
+			const auto actor = g_naviActor;
+			if (!actor || Rd<GuestAddress>(actor) != 0x84b45e18 || WantHidePlayer()) return;
+			const auto her = Rd<std::array<float, 3>>(actor + 796);
+			for (std::size_t i = 0; i < g_naviGlow.size(); ++i) {
+				const auto record = g_naviGlow[i].load(std::memory_order_relaxed);
+				if (!record) continue;
+				const auto at = Rd<std::array<float, 3>>(record + 0x2a0);
+				const auto& was = g_wrNaviGlowAt[i];
+				// (5 m, ESTIMATE: the game writes the glow at her body, which was up to 3.4 m from her actor's place while she flew
+				// round Link, lab 2026-12-07; farther than that the record is taken to be another effect's now)
+				const bool atHer = std::fabs(at[0] - her[0]) < 5.0F && std::fabs(at[1] - her[1]) < 5.0F && std::fabs(at[2] - her[2]) < 5.0F;
+				const bool ours = std::fabs(at[0] - was[0]) < 0.01F && std::fabs(at[1] - was[1]) < 0.01F && std::fabs(at[2] - was[2]) < 0.01F;
+				if (!atHer && !ours) { if (g_wrGlowLog > 0) --g_wrGlowLog, log::Info("replay: glow 0x{:x} at {:.2f} {:.2f} {:.2f} left (hers {:.2f} {:.2f} {:.2f}, ours {:.2f} {:.2f} {:.2f}) T {:.2f}", record, at[0], at[1], at[2], her[0], her[1], her[2], was[0], was[1], was[2], g_wrPlayT.load()); continue; }
+				WrPlaceNaviGlow(record);
+				g_wrNaviGlowAt[i] = Rd<std::array<float, 3>>(record + 0x2a0);
+				if (g_wrGlowLog > 0) --g_wrGlowLog, log::Info("replay: glow 0x{:x} from {:.2f} {:.2f} {:.2f} to {:.2f} {:.2f} {:.2f} T {:.2f} ({})", record, at[0], at[1], at[2], g_wrNaviGlowAt[i][0], g_wrNaviGlowAt[i][1], g_wrNaviGlowAt[i][2], g_wrPlayT.load(), atHer ? "at her" : "ours");
+			}
+		}
 		GuestFunction g_setEffectMatrix = nullptr;
 		void SetEffectMatrixHook(void* context)
 		{
 			const auto record = *static_cast<const GuestAddress*>(context);
+			const auto srcMatrix = static_cast<const GuestAddress*>(context)[1];
 			g_setEffectMatrix(context);
+			if (g_wrGlowLog > 0 && g_naviModel) {
+				bool known = false;
+				for (auto& g : g_naviGlow) known = known || g.load(std::memory_order_relaxed) == record;
+				const auto sk = Rd<GuestAddress>(g_naviModel + 248);
+				const auto wl = sk ? Rd<GuestAddress>(sk + 32) : 0;
+				const auto at = Rd<std::array<float, 3>>(record + 0x2a0);
+				const auto her = Rd<std::array<float, 3>>(g_naviActor + 796);
+				const bool nearPoint = std::fabs(at[0] - g_wrGlowPt[0]) < 1.5F && std::fabs(at[1] - g_wrGlowPt[1]) < 1.5F && std::fabs(at[2] - g_wrGlowPt[2]) < 1.5F;
+				if (g_wrGlowPt[0] != 0.0F ? nearPoint : (std::fabs(at[0] - her[0]) < 5.0F && std::fabs(at[2] - her[2]) < 5.0F))
+					--g_wrGlowLog, log::Info("glowsrc: record 0x{:x} known {} src 0x{:x} (navi model 0x{:x}, skel world 0x{:x}..+0x{:x}) at {:.2f} {:.2f} {:.2f}", record, known, srcMatrix, g_naviModel, wl, 64 * 22, at[0], at[1], at[2]);
+			}
 			const auto actor = g_naviActor;
 			if (!actor || !record || Rd<GuestAddress>(actor) != 0x84b45e18) return;
 			const auto her = Rd<std::array<float, 3>>(actor + 796);
 			const auto at = Rd<std::array<float, 3>>(record + 0x2a0);
+			if (g_wrState.load(std::memory_order_relaxed) == 2 && !WantHidePlayer() && std::fabs(at[0] - her[0]) < 5.0F && std::fabs(at[1] - her[1]) < 5.0F && std::fabs(at[2] - her[2]) < 5.0F) {
+				for (auto& g : g_naviGlow)
+					if (g.load(std::memory_order_relaxed) == record) { WrPlaceNaviGlow(record); return; }  // (a known glow of hers: to the recorded Navi)
+			}
 			// ESTIMATE: 0.5 m. Measured: the record was 0.02 m from her position.
 			if (!(std::fabs(at[0] - her[0]) < 0.5F && std::fabs(at[1] - her[1]) < 0.5F && std::fabs(at[2] - her[2]) < 0.5F)) return;
 			bool known = false;
@@ -6345,10 +8090,42 @@ namespace pm::hookshot
 					}
 				}
 			if (WantHidePlayer()) Wr(record + 0x2a4, at[1] - g_naviDrop.load(std::memory_order_relaxed));
+			else if (g_wrState.load(std::memory_order_relaxed) == 2) WrPlaceNaviGlow(record);
 		}
 
+		// Longshot 4.0 (2026-12-06) has no hos_oot_lift_player. The player's update (f_82c415e0) instead calls the mod API's
+		// hook site "player_update": it tests the byte hos_site_on_player_update and, if set, calls the function pointer
+		// hos_site_fn_player_update with the guest context alone (code at f_82c415e0 + 0x566 in 4.0.0: x19 = the actor,
+		// x23 = actor + 0x328, x28 = 0xc4, the same registers 3.2 handed hos_oot_lift_player). Photomode puts its own function
+		// there and calls whatever was there before when the site was already on.
+		void (*g_sitePlayerPrev)(void*) = nullptr;
+		void PlayerSiteChain(void* context, GuestAddress)
+		{
+			if (g_sitePlayerPrev) g_sitePlayerPrev(context);
+		}
+		void UpdatePlayerSpots(void* context, GuestAddress actor);
+		std::atomic<GuestAddress> g_lifeActor{ 0 };  // the player's actor as the update last saw it (test command hk life)
+		void PlayerSite(void* context)
+		{
+			UpdatePlayerSpots(context, static_cast<const GuestAddress*>(context)[19]);
+		}
+		// The site's function pointer and on byte through the .refptr cells the game's own code reads; nullptr when this build
+		// has no such site (Longshot 3.x).
+		bool PlayerSiteCells(void (**&fn)(void*), volatile std::uint8_t*& on)
+		{
+			const HMODULE exe = GetModuleHandleW(nullptr);
+			auto* fnRef = reinterpret_cast<void (***)(void*)>(ModuleSymbol(exe, ".refptr.hos_site_fn_player_update", false));
+			auto* onRef = reinterpret_cast<volatile std::uint8_t**>(ModuleSymbol(exe, ".refptr.hos_site_on_player_update", false));
+			if (!fnRef || !onRef || !*fnRef || !*onRef) return false;
+			fn = *fnRef;
+			on = *onRef;
+			return true;
+		}
+
+		std::atomic<int> g_spotDiag[4]{};  // test (hk spotstat): player updates, as Link, past the hide / Navi code, spots acquired
 		void UpdatePlayerSpots(void* context, GuestAddress actor)
 		{
+			++g_spotDiag[0];
 			g_playerUpdate(context, actor);
 			if (Rd<GuestAddress>(actor) != 0x84b45e18) return;
 			const auto components = Rd<GuestAddress>(actor + 624);
@@ -6360,6 +8137,8 @@ namespace pm::hookshot
 			const auto movement = components ? Rd<GuestAddress>(components + 800) : 0;
 			if (movement < 0x1d50 || Rd<GuestAddress>(movement + 24) != actor ||
 				Rd<GuestAddress>(movement - 0x1d50) != 0x84b6c460) return;
+			g_lifeActor.store(actor, std::memory_order_relaxed);
+			++g_spotDiag[1];
 			{  // a Link photomode spawned is not the player (see g_spawnedSkeletons)
 				const auto mc = components ? Rd<GuestAddress>(components + 8) : 0;
 				const auto ms = mc ? Rd<GuestAddress>(mc + 24) : 0;
@@ -6505,6 +8284,7 @@ namespace pm::hookshot
 				}
 			}
 			ApplyWorldHide();
+			ApplyReplayLootHide();
 			UpdateSceneActors(context);
 			if (const int pp = g_pointProbe.exchange(0); pp) {  // (lab: native point probe)
 				auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
@@ -6524,6 +8304,7 @@ namespace pm::hookshot
 					log::Info("hookshot: point probe: returned 0x{:x}, active {}", p, Rd<std::uint32_t>(ppool + 72));
 				}
 			}
+			++g_spotDiag[2];
 			if (!TryAcquireSRWLockExclusive(&g_spotLock)) return;
 			if (g_requestedSpotCount || g_ownedPool) {
 				const auto pool = FindSpotPool();
@@ -6551,6 +8332,7 @@ namespace pm::hookshot
 							owned.address = spot;
 							owned.attachment = Rd<GuestAddress>(spot + 256);
 							g_ownedPool = pool.address;
+							++g_spotDiag[3];
 							added = true;
 						}
 						if (added || owned.applied != g_requestedSpots[i] || !(Rd<std::uint8_t>(owned.address + 306) & 1)) {
@@ -6589,8 +8371,11 @@ namespace pm::hookshot
 				auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
 				g_acquireSpot = reinterpret_cast<GuestFunction>(image + HostRva("f_831ea5d0", 0x1690fbc0));
 				g_returnSpot = reinterpret_cast<GuestFunction>(image + HostRva("f_80af1050", 0x11319730));
-				auto* target = image + HostRva("hos_oot_lift_player", 0x205f5630);
-				const auto created = MH_CreateHook(target, reinterpret_cast<void*>(&UpdatePlayerSpots), reinterpret_cast<void**>(&g_playerUpdate));
+				void (**siteFn)(void*) = nullptr;
+				volatile std::uint8_t* siteOn = nullptr;
+				const bool site = PlayerSiteCells(siteFn, siteOn);  // (Longshot 4.0)
+				auto* target = site ? nullptr : image + HostRva("hos_oot_lift_player", 0x205f5630);
+				const auto created = site ? MH_OK : MH_CreateHook(target, reinterpret_cast<void*>(&UpdatePlayerSpots), reinterpret_cast<void**>(&g_playerUpdate));
 				if (created == MH_OK) {
 					// All scene hooks are switched on together: each MH_EnableHook stops every thread of the game while it patches,
 					// and in the lab the first Hide took about 0.4 s with two of them (a 577 ms gap between frames, run stutter1,
@@ -6604,11 +8389,20 @@ namespace pm::hookshot
 					auto* battle = image + battleRva;
 					const bool battleHook = HostCodeMatches(image, battleRva, battleEntry) &&
 						MH_CreateHook(battle, reinterpret_cast<void*>(&BattlePresentationInitHook), reinterpret_cast<void**>(&g_battlePresentationInit)) == MH_OK;
-					MH_QueueEnableHook(target);
+					if (target) MH_QueueEnableHook(target);
 					if (effectHook) MH_QueueEnableHook(effect);
 					if (battleHook) MH_QueueEnableHook(battle);
 					const auto enabled = MH_ApplyQueued();
 					if (enabled == MH_OK) {
+						if (site) {
+							g_sitePlayerPrev = *siteOn ? *siteFn : nullptr;
+							g_playerUpdate = &PlayerSiteChain;
+							*siteFn = &PlayerSite;
+							std::atomic_thread_fence(std::memory_order_seq_cst);
+							*siteOn = 1;
+							log::Info("Longshot 4: the player_update site is photomode's (it was {}, 0x{:x})", g_sitePlayerPrev ? "on" : "off",
+								reinterpret_cast<std::uintptr_t>(g_sitePlayerPrev));
+						}
 						if (effectHook) log::Info("Longshot: effect matrix hook in (Navi's glow hides with Link)");
 						else log::Info("Longshot: no effect matrix hook: Navi's glow stays when Link is hidden");
 						if (battleHook) log::Info("Longshot: BattlePresentationParam hook in (spawned bosses will not trigger boss music)");
@@ -6618,7 +8412,7 @@ namespace pm::hookshot
 					if (battleHook) MH_RemoveHook(battle);
 					if (effectHook) MH_RemoveHook(effect);
 					log::Info("Longshot: could not enable native spotlight updates ({})", static_cast<int>(enabled));
-					MH_RemoveHook(target);
+					if (target) MH_RemoveHook(target);
 				} else {
 					log::Info("Longshot: could not install native spotlight updates ({})", static_cast<int>(created));
 				}
@@ -6636,7 +8430,10 @@ namespace pm::hookshot
 			constexpr std::uint8_t playerEntry[] = { 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xec, 0xc8 };
 			constexpr std::uint8_t acquireEntry[] = { 0x48, 0x83, 0xec, 0x28, 0x48, 0x89, 0xce, 0x48, 0xbf, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x41, 0xbe, 0xec, 0xa5, 0x1e, 0x83 };
 			constexpr std::uint8_t returnEntry[] = { 0x48, 0x83, 0xec, 0x38, 0x48, 0x89, 0xce, 0x49, 0xbf, 0x20, 0x12, 0xca, 0x84, 0x00, 0x10, 0x00, 0x00 };
-			return HostCodeMatches(image, HostRva("hos_oot_lift_player", 0x205f5630), playerEntry) &&
+			void (**siteFn)(void*) = nullptr;
+			volatile std::uint8_t* siteOn = nullptr;
+			const bool site = PlayerSiteCells(siteFn, siteOn);  // (Longshot 4.0: the player_update site instead of hos_oot_lift_player)
+			return (site || HostCodeMatches(image, HostRva("hos_oot_lift_player", 0x205f5630), playerEntry)) &&
 				HostCodeMatches(image, HostRva("f_831ea5d0", 0x1690fbc0) + 0xc, acquireEntry) && HostCodeMatches(image, HostRva("f_80af1050", 0x11319730) + 0xc, returnEntry);
 		}();
 		return matches;
@@ -6648,8 +8445,11 @@ namespace pm::hookshot
 		AcquireSRWLockExclusive(&g_spotLock);
 		const auto count = std::min(lights.size(), g_requestedSpots.size());
 		const auto staged = lights.first(count);
+		// frozen, or monsters held (a take's stand-in monsters hold them too): the player update that creates and moves the spots
+		// does not run then (lab lt4 / lt5, 2026-12-07: no player update at all while a take played, so a light added there never came)
+		const bool held = g_frozen.load() || MonsterHold();
 		if (g_ownedPool && (count < g_requestedSpotCount ||
-			(g_frozen.load() && !std::ranges::equal(staged, std::span(g_requestedSpots).first(g_requestedSpotCount))))) {
+			(held && !std::ranges::equal(staged, std::span(g_requestedSpots).first(g_requestedSpotCount))))) {
 			// The render thread can change fields on our existing spots while the actor update is paused.
 			// Pool creation and return stay on the game thread.
 			const auto pool = FindSpotPool();
@@ -6658,7 +8458,7 @@ namespace pm::hookshot
 					auto& owned = g_ownedSpots[i];
 					if (!IsOwnedSpot(pool, owned)) continue;
 					if (i >= count) MuteNativeSpot(owned.address);
-					else if (g_frozen.load() && (owned.applied != staged[i] || !(Rd<std::uint8_t>(owned.address + 306) & 1))) {
+					else if (held && (owned.applied != staged[i] || !(Rd<std::uint8_t>(owned.address + 306) & 1))) {
 						ApplyNativeSpot(owned.address, staged[i]);
 						owned.applied = staged[i];
 					}
@@ -6670,6 +8470,11 @@ namespace pm::hookshot
 		g_requestedSpotCount = count;
 		if (g_frozen.load() && count != previousCount) {
 			AllowFrozenUpdates(750);
+		}
+		if (MonsterHold() && count != previousCount) {  // (the hold is lifted for a moment so the player update makes / returns the spot)
+			const auto until = GetTickCount64() + 400;  // ESTIMATE: a few game updates
+			auto previous = g_monsterLiftUntil.load();
+			while (previous < until && !g_monsterLiftUntil.compare_exchange_weak(previous, until)) {}
 		}
 		ReleaseSRWLockExclusive(&g_spotLock);
 	}
@@ -6739,6 +8544,36 @@ namespace pm::hookshot
 			}
 			ec.clear();
 			const auto directory = romfs / L"Pack" / L"Actor";
+			// The actor packs' file names. Longshot 3.x keeps the game's files in a romfs folder; Longshot 4.0 reads them straight
+			// from the player's .nup and keeps no folder, but its data\longshot_romfs.idx (beside the game exe) holds every
+			// file's path as plain text ("Pack/Actor/<name>.pack.zs").
+			std::vector<std::wstring> actorFiles;
+			for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec))
+				actorFiles.push_back(it->path().filename().wstring());
+			if (actorFiles.empty()) {
+				wchar_t module[MAX_PATH]{};
+				GetModuleFileNameW(nullptr, module, MAX_PATH);
+				const auto idx = std::filesystem::path(module).parent_path() / L"data" / L"longshot_romfs.idx";
+				if (std::ifstream in(idx, std::ios::binary); in) {
+					const std::string data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+					constexpr std::string_view head = "Pack/Actor/", tail = ".pack.zs";
+					// (the paths follow each other with no separator: "...pack.zsPack/Actor/Next.pack.zs")
+					for (std::size_t at = data.find(head); at != std::string::npos; at = data.find(head, at + head.size())) {
+						const std::size_t from = at + head.size(), end = data.find(tail, from);
+						if (end == std::string::npos || end - from > 120) continue;
+						const std::string_view name(data.data() + from, end - from + tail.size());
+						if (!std::ranges::all_of(name.substr(0, end - from), [](char c) { return std::isalnum(static_cast<unsigned char>(c)) || c == '_'; })) continue;
+						actorFiles.emplace_back(name.begin(), name.end());
+					}
+					log::Info("Longshot: {} actor packs listed in {}", actorFiles.size(), idx.string());
+				}
+			}
+			std::ranges::sort(actorFiles);
+			actorFiles.erase(std::unique(actorFiles.begin(), actorFiles.end()), actorFiles.end());
+			const auto hasPack = [&actorFiles](const std::string& pack) {
+				const std::wstring file = std::wstring(pack.begin(), pack.end()) + L".pack.zs";
+				return std::ranges::binary_search(actorFiles, file);
+			};
 			for (const SceneAsset& actor : {
 				SceneAsset{ "Animal_Epona_Child", "Epona (Young)", true, {}, {}, SceneCategory::Animal },
 				SceneAsset{ "Animal_Epona_Adult", "Epona (Adult)", true, {}, {}, SceneCategory::Animal },
@@ -6782,8 +8617,7 @@ namespace pm::hookshot
 				SceneAsset{ "Dm_Animal_Kokiri_Insect_A", "Kokiri Forest Insect (Cutscene)", false, {}, {}, SceneCategory::Animal },
 				SceneAsset{ "Dm_Animal_Pigeon", "Pigeon (Cutscene)", true, {}, {}, SceneCategory::Animal }
 			}) {
-				std::error_code status;
-				if (std::filesystem::is_regular_file(directory / (actor.pack + ".pack.zs"), status)) entries.push_back(actor);
+				if (hasPack(actor.pack)) entries.push_back(actor);
 			}
 			struct NamedEquipment { std::string_view pack, label; };
 			constexpr NamedEquipment kNamedEquipment[]{
@@ -6817,8 +8651,8 @@ namespace pm::hookshot
 				{ "Npc_Equipment_Mask_Skull", "Skull Mask" },
 				{ "Npc_Equipment_Mask_Spooky", "Spooky Mask" }
 			};
-			for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
-				auto name = it->path().filename().wstring();
+			for (const auto& file : actorFiles) {
+				auto name = file;
 				const bool cutscene = name.starts_with(L"Dm_Npc_");
 				if ((!cutscene && !name.starts_with(L"Npc_")) || !name.ends_with(L".pack.zs")) continue;
 				name.resize(name.size() - 8);
@@ -6834,8 +8668,7 @@ namespace pm::hookshot
 				// A cutscene double of a character that also has a normal version is left out: it glows (its cutscene lighting
 				// could not be taken off). Characters that only exist as a cutscene version (Ganondorf, Rauru, ...) stay.
 				if (cutscene) {
-					std::error_code twin;
-					if (std::filesystem::is_regular_file(directory / (pack.substr(3) + ".pack.zs"), twin)) continue;
+					if (hasPack(pack.substr(3))) continue;
 				}
 				std::string label = pack.substr(prefix);
 				std::ranges::replace(label, '_', ' ');
@@ -6908,8 +8741,7 @@ namespace pm::hookshot
 				{ "Item_Mask_Zora", "Zora Mask" }, { "Item_Mask_Gerudo", "Gerudo Mask" },
 			};
 			for (const auto& gear : kLinkGear) {
-				std::error_code fe;
-				if (!std::filesystem::is_regular_file(directory / (std::string(gear.pack) + ".pack.zs"), fe)) continue;
+				if (!hasPack(std::string(gear.pack))) continue;
 				const std::span<const ScenePose> states = gear.pack == "Weapon_Range_Bow" ? std::span<const ScenePose>(kBowPoses)
 					: gear.pack == "Weapon_Range_SlingShot" ? std::span<const ScenePose>(kSlingshotPoses)
 					: gear.pack.starts_with("Weapon_Shield_") ? std::span<const ScenePose>(kShieldPoses) : std::span<const ScenePose>{};
@@ -6918,8 +8750,8 @@ namespace pm::hookshot
 			// Monsters the game placed can be clicked and edited like an NPC (the user 2026-11-28), but they are not offered to add:
 			// a spawned monster runs its own AI (attacks, flees, despawns). Only the ones listed above can be added.
 			const std::size_t editOnlyFrom = entries.size();
-			for (std::filesystem::directory_iterator it(directory, ec), end; !ec && it != end; it.increment(ec)) {
-				auto name = it->path().filename().wstring();
+			for (const auto& file : actorFiles) {
+				auto name = file;
 				if (!name.starts_with(L"Enemy_") || !name.ends_with(L".pack.zs")) continue;
 				name.resize(name.size() - 8);
 				if (name.size() <= 6 || name.size() >= 128 || !std::ranges::all_of(name, [](wchar_t c) {
@@ -6950,6 +8782,20 @@ namespace pm::hookshot
 				SceneAsset monster{ std::move(pack), std::move(label), true, stances, {}, SceneCategory::Monster };
 				monster.editOnly = true;
 				entries.push_back(std::move(monster));
+			}
+			// the game's items and weapons (arrows, bombs, seeds ...) for the world replay's stand-ins only
+			for (const auto& file : actorFiles) {
+				auto name = file;
+				if (!(name.starts_with(L"Item_") || name.starts_with(L"Weapon_") || name.starts_with(L"Obj_Rupee") || name.starts_with(L"Obj_Heart") || name == L"Obj_Bomb.pack.zs" || name == L"Obj_Bombchu.pack.zs" ||
+					name.starts_with(L"EnvironmentalAnimal_") || name.starts_with(L"Animal_") || name.starts_with(L"Horse_")) || !name.ends_with(L".pack.zs")) continue;  // (animals not in the Studio list: a wagon horse)  // (bird swarms: their children are recorded as <swarm>_Child<n>)
+				name.resize(name.size() - 8);
+				if (name.size() >= 128 || !std::ranges::all_of(name, [](wchar_t c) { return c == L'_' || (c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z'); })) continue;
+				std::string pack;
+				for (wchar_t c : name) pack.push_back(static_cast<char>(c));
+				if (std::ranges::any_of(entries, [&pack](const SceneAsset& a) { return a.pack == pack; })) continue;
+				SceneAsset item{ pack, pack, false, {}, {}, SceneCategory::Item };
+				item.replayOnly = true;
+				entries.push_back(std::move(item));
 			}
 			// a boss whose plain name is also a plain monster's (Lizalfos, Meg) says so
 			for (std::size_t i = editOnlyFrom; i < entries.size(); ++i) {
@@ -7538,9 +9384,11 @@ namespace pm::hookshot
 		// in the game's own command buffer, before it makes the frames in between. Probe: logs what it is handed.
 		using FramegenRecordFn = bool (*)(VkCommandBuffer, VkImageView, std::uint32_t, std::uint32_t, const int*, std::uintptr_t);
 		FramegenRecordFn g_fgRecord = nullptr;
+		std::atomic<std::uint64_t> g_fgLastTick{ 0 };  // when the game last handed a frame to its frame generation
 		std::atomic<int> g_fgRecordSeen{ 0 };
 		bool HkFramegenRecord(VkCommandBuffer cmd, VkImageView src, std::uint32_t w, std::uint32_t h, const int* crop, std::uintptr_t extra)
 		{
+			g_fgLastTick.store(GetTickCount64(), std::memory_order_relaxed);
 			if (const int n = g_fgRecordSeen.fetch_add(1); n < 2) {
 				vkdepth::ColorViewInfo ci;
 				const bool known = vkdepth::ColorView(src, ci);
@@ -7567,6 +9415,12 @@ namespace pm::hookshot
 			else
 				log::Info("hookshot: frame generation input: hook failed");
 		}
+	}
+
+	bool FrameGenRunning()
+	{
+		const auto t = g_fgLastTick.load(std::memory_order_relaxed);
+		return t && GetTickCount64() - t < 150;
 	}
 
 	void SetFrameGen(bool allow)
@@ -7615,6 +9469,71 @@ namespace pm::hookshot
 			}
 			return g_damage(oldHealth, newHealth, amount);
 		}
+		// Longshot 4.0 has no hos_oot_damage, and its cheats mod's Invincible toggle could not be switched from outside (its
+		// game_setting_set call did not change the value read back, lab ls40 god1). Instead the mod API sites player_lifeHit and
+		// player_lifeWrite are used: the game calls them from f_804bd8c0 (the life update, run every frame for every actor with
+		// life) right before its two compare-exchanges of the life value, with x13 = the life's guest address, x11 = the old
+		// value, x12 = the new one, x19 = the object Link's movement pointer points 0x1d50 into (vtable 0x84b6c460 at +0, the
+		// actor at +24, +7184 = the life holder, life at +8; life counts quarter hearts: 19 = 4 3/4 hearts), and
+		// reads x12 back afterwards. It is the place Hookshot's own heart protection patched (hookshot-src nx2/oot_patches.py
+		// patch_life, same guard). Lab ls40 god9: lifeHit fires every frame, lifeWrite never did while Link was being hit, so
+		// damage goes through the lifeHit one. While the camera is up a loss of life for the player is turned into "no change".
+		std::atomic<bool> g_lifeSiteIn{ false };
+		void (*g_lifeSitePrev[2])(void*){};
+		bool IsPlayerMovement(GuestAddress base)
+		{
+			// base = the object the movement pointer (components +800) points 0x1d50 into: its vtable 0x84b6c460 is at +0,
+			// the actor at +24 (lab ls40 god11)
+			if (!base || Rd<GuestAddress>(base) != 0x84b6c460) return false;
+			const auto actor = Rd<GuestAddress>(base + 24);
+			if (!actor || Rd<GuestAddress>(actor) != 0x84b45e18) return false;
+			const auto components = Rd<GuestAddress>(actor + 624);
+			return components && Rd<GuestAddress>(components + 800) == base + 0x1d50;
+		}
+		void ProtectLife(GuestAddress* x)
+		{
+			const auto oldLife = static_cast<std::uint32_t>(x[11]), newLife = static_cast<std::uint32_t>(x[12]);
+			if (newLife >= oldLife || !IsPlayerMovement(x[19]) || x[13] != Rd<GuestAddress>(x[19] + 7184) + 8) return;
+			if (!g_god.load(std::memory_order_relaxed)) {
+				static std::atomic<int> seen{ 0 };
+				if (seen.fetch_add(1) < 3) log::Info("Longshot 4: Link's life {} -> {} (godmode off)", oldLife, newLife);
+				return;
+			}
+			x[12] = (x[12] & ~0xffffffffULL) | oldLife;
+			if (g_godBlocked.fetch_add(1) < 3) log::Info("Longshot 4: photo mode kept Link's life ({} would have become {})", oldLife, newLife);
+		}
+		void LifeHitSite(void* context)
+		{
+			ProtectLife(static_cast<GuestAddress*>(context));
+			if (g_lifeSitePrev[0]) g_lifeSitePrev[0](context);
+		}
+		void LifeWriteSite(void* context)
+		{
+			ProtectLife(static_cast<GuestAddress*>(context));
+			if (g_lifeSitePrev[1]) g_lifeSitePrev[1](context);
+		}
+		bool InstallLifeSite()
+		{
+			const HMODULE exe = GetModuleHandleW(nullptr);
+			constexpr const char* kNames[2][2]{
+				{ ".refptr.hos_site_fn_player_lifeHit", ".refptr.hos_site_on_player_lifeHit" },
+				{ ".refptr.hos_site_fn_player_lifeWrite", ".refptr.hos_site_on_player_lifeWrite" } };
+			void (*const mine[2])(void*){ &LifeHitSite, &LifeWriteSite };
+			int done = 0;
+			for (int i = 0; i < 2; ++i) {
+				auto* fnRef = reinterpret_cast<void (***)(void*)>(ModuleSymbol(exe, kNames[i][0], false));
+				auto* onRef = reinterpret_cast<volatile std::uint8_t**>(ModuleSymbol(exe, kNames[i][1], false));
+				if (!fnRef || !onRef || !*fnRef || !*onRef) continue;
+				g_lifeSitePrev[i] = **onRef ? **fnRef : nullptr;
+				**fnRef = mine[i];
+				**onRef = 1;
+				++done;
+			}
+			if (done != 2) return false;  // (a site already taken over stays in place: only its own guard runs, harmless)
+			g_lifeSiteIn = true;
+			log::Info("Longshot 4: the player_lifeHit / player_lifeWrite sites are photomode's: no damage while the camera is up");
+			return true;
+		}
 		void ApplyProtectFlag()
 		{
 			int* flag = g_protectFlag.load();
@@ -7648,7 +9567,7 @@ namespace pm::hookshot
 					if (flag && VirtualQuery(flag, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_READWRITE | PAGE_WRITECOPY)) && *flag >= 0 && *flag <= 1) {
 						g_protectFlag = flag;
 						log::Info("hookshot: no damage function, using the protect-hearts flag (now {})", *flag);
-					} else {
+					} else if (!InstallLifeSite()) {
 						log::Info("hookshot: no way to stop damage found in this build: Link can be hurt in photo mode");
 					}
 				}
@@ -7767,12 +9686,1159 @@ namespace pm::hookshot
 		if (!LensOn()) SetTile(1, 0, 0);
 	}
 
+	// Longshot's own input recording (found by COFF symbol name; signatures read from the v3.2.0 exe, 2026-12-03):
+	//   int  hos_input_record_start(const char* file /* null or "" = its own name in <user>/recordings */, int)
+	//   void hos_input_record_stop()
+	//   int  hos_input_play_start(const char* file /* null = the last recording */, int, float /* <= 0 = the game's default */)
+	//   void hos_input_play_stop()
+	//   void hos_input_movie_status(void* out /* 0x2b0 bytes: +0 state (0 idle, 1 recording, 2 playing), +0x30 file, +0x230 text */)
+	// The game's real-time step row: the int at mkwvk::opts + 0x6C in longshot_vk.dll (v3.2.0: the option that
+	// HOS_REALTIME_STEP overrides at start; its reader at vk RVA 0x3B44D3). 1 = the step follows the wall clock (normal),
+	// 0 = the game's own whole steps (what a replay needs). TEST ONLY: set to 0 while the game runs, a take records
+	// "per frame" and replays without leaving its path, but the game then runs at a third of its speed (lab, 2026-12-03);
+	// set from the start (HOS_REALTIME_STEP=0) it runs at full speed. a_value < 0 only reads. Returns the value before,
+	// -100 when the option block is not found or the value there is not 0 / 1 (another game version).
+	int WholeSteps(int a_value)
+	{
+		if (!g_longshot) return -100;
+		static int* opts = nullptr;
+		if (!opts) opts = FindFramegenOption();
+		if (!opts) return -100;
+		int* v = reinterpret_cast<int*>(reinterpret_cast<std::uint8_t*>(opts) + 0x6C);
+		const int was = *v;
+		if (was != 0 && was != 1) return -100;
+		if (a_value == 0 || a_value == 1) *v = a_value;
+		return was;
+	}
+	// ---- World replay: the take's file, the clock, matching live skeletons to recorded ones (present thread) ----
+	namespace
+	{
+		double    g_wrLastPresent = 0;
+		bool      g_wrPaused = false;
+		float     g_wrSpeed = 1.0F;
+		bool      g_wrLoop = true;
+		ULONGLONG g_wrBindAt = 0;
+		int       g_wrPlayScanFrom = 0;
+		void WrUnmap()
+		{
+			if (g_wrView) UnmapViewOfFile(g_wrView);
+			if (g_wrMap) CloseHandle(g_wrMap);
+			if (g_wrMapFile != INVALID_HANDLE_VALUE) CloseHandle(g_wrMapFile);
+			g_wrView = nullptr, g_wrMap = nullptr, g_wrMapFile = INVALID_HANDLE_VALUE, g_wrViewSize = 0;
+		}
+		bool WrWriteAll(HANDLE f, const void* data, std::size_t n)
+		{
+			const auto* p = static_cast<const std::uint8_t*>(data);
+			while (n) {
+				DWORD done = 0;
+				const DWORD part = static_cast<DWORD>(std::min<std::size_t>(n, 1u << 30));
+				if (!WriteFile(f, p, part, &done, nullptr) || !done) return false;
+				p += done, n -= done;
+			}
+			return true;
+		}
+		// recording: what the game threads appended goes to the file
+		void WrFlush(bool all)
+		{
+			if (g_wrFile == INVALID_HANDLE_VALUE) return;
+			std::vector<std::uint8_t> out;
+			AcquireSRWLockExclusive(&g_wrLock);
+			if (all || g_wrBuf.size() >= (4u << 20)) out.swap(g_wrBuf);
+			ReleaseSRWLockExclusive(&g_wrLock);
+			if (!out.empty() && !WrWriteAll(g_wrFile, out.data(), out.size())) log::Info("world replay: could not write the take ({})", GetLastError());
+		}
+		template <class T> void Put(std::vector<std::uint8_t>& o, const T& v)
+		{
+			const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+			o.insert(o.end(), p, p + sizeof(T));
+		}
+		void PutStr(std::vector<std::uint8_t>& o, const std::string& s)
+		{
+			Put(o, static_cast<std::uint16_t>(std::min<std::size_t>(s.size(), 65535)));
+			o.insert(o.end(), s.begin(), s.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(s.size(), 65535)));
+		}
+		template <class T> bool Get(const std::uint8_t*& p, const std::uint8_t* end, T& v)
+		{
+			if (end - p < static_cast<std::ptrdiff_t>(sizeof(T))) return false;
+			std::memcpy(&v, p, sizeof(T));
+			p += sizeof(T);
+			return true;
+		}
+		bool GetStr(const std::uint8_t*& p, const std::uint8_t* end, std::string& s)
+		{
+			std::uint16_t n = 0;
+			if (!Get(p, end, n) || end - p < n) return false;
+			s.assign(reinterpret_cast<const char*>(p), n);
+			p += n;
+			return true;
+		}
+		// each skeleton's death in the take: its Death_Disappear (or Death_Start) effect, read from the .emits beside it (names and
+		// owners only, so also for a take from another game session)
+		std::unordered_map<GuestAddress, float> WrDeaths(const std::filesystem::path& take)
+		{
+			std::unordered_map<GuestAddress, float> out, start;
+			auto f = take;
+			f.replace_extension(L".emits");
+			std::vector<WrEmit> list;
+			std::uint64_t token = 0;
+			if (!WrReadEmits(take, list, token)) return out;
+			for (const auto& e : list) {
+				if (!e.ownerSkel) continue;
+				const std::string_view n(e.name, strnlen(e.name, sizeof e.name));
+				if (n == "Death_Disappear" && !out.contains(e.ownerSkel)) out[e.ownerSkel] = e.t;
+				else if (n == "Death_Start" && !start.contains(e.ownerSkel)) start[e.ownerSkel] = e.t;
+			}
+			for (const auto& [skel, t] : start) if (!out.contains(skel)) out[skel] = t + 0.5F;  // (ESTIMATE: half a second of dying)
+			return out;
+		}
+		void WrLife(WrTrack& tr, const std::unordered_map<GuestAddress, float>& deaths)
+		{
+			// begin: the first pose placed in the world (a spawned monster's first solves can be at the world's origin, before its
+			// actor was put down: the user's Peahat larvae), or the first path sample
+			float b = 1e30F, e = -1e30F;
+			for (std::size_t i = 0; i < tr.t.size(); ++i) {
+				const float* s = WrData(tr, i);
+				if (!s) continue;
+				const auto o = WrOrigin(tr, s);
+				const float x = s[12] + (std::isfinite(o[0]) ? o[0] : 0.0F), y = s[13] + (std::isfinite(o[1]) ? o[1] : 0.0F), z = s[14] + (std::isfinite(o[2]) ? o[2] : 0.0F);
+				if (std::abs(x) + std::abs(y) + std::abs(z) > 1.0F) { b = tr.t[i]; break; }
+			}
+			if (!tr.t.empty()) e = tr.lastSeen;
+			if (!tr.pt.empty()) b = std::min(b, tr.pt.front()), e = std::max(e, tr.pt.back());
+			if (b > 1e29F) b = tr.t.empty() ? 0.0F : tr.t.front();
+			if (const auto it = deaths.find(tr.skel); it != deaths.end() && it->second > b) e = std::min(e, it->second), tr.died = it->second;
+			tr.begin = b, tr.end = std::max(b, e);
+		}
+		// file: 32-byte header (magic, version, footer place, length in seconds, track count), the samples, the footer (per
+		// track: model pack, actor pack, skeleton, joint count, last seen, first origin, then every sample's time and place)
+		bool WrLoad(const std::filesystem::path& path)
+		{
+			WrUnmap();
+			AcquireSRWLockExclusive(&g_wrLock);
+			g_wrTracks.clear(), g_wrBind.clear(), g_wrDuration = 0;
+			ReleaseSRWLockExclusive(&g_wrLock);
+			g_wrMapFile = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+			if (g_wrMapFile == INVALID_HANDLE_VALUE) return false;
+			LARGE_INTEGER size{};
+			GetFileSizeEx(g_wrMapFile, &size);
+			g_wrMap = size.QuadPart > 32 ? CreateFileMappingW(g_wrMapFile, nullptr, PAGE_READONLY, 0, 0, nullptr) : nullptr;
+			g_wrView = g_wrMap ? static_cast<const std::uint8_t*>(MapViewOfFile(g_wrMap, FILE_MAP_READ, 0, 0, 0)) : nullptr;
+			if (!g_wrView) { WrUnmap(); return false; }
+			WrLoadEmits(path);
+			g_wrViewSize = static_cast<std::uint64_t>(size.QuadPart);
+			std::uint32_t magic = 0, version = 0, tracks = 0;
+			std::uint64_t footer = 0;
+			float duration = 0;
+			std::memcpy(&magic, g_wrView, 4), std::memcpy(&version, g_wrView + 4, 4), std::memcpy(&footer, g_wrView + 8, 8);
+			std::memcpy(&duration, g_wrView + 16, 4), std::memcpy(&tracks, g_wrView + 20, 4);
+			if (magic != kWrMagic || (version != 1 && version != 2) || footer < 32 || footer >= g_wrViewSize) { WrUnmap(); return false; }
+			std::vector<WrTrack> list;
+			const std::uint8_t* p = g_wrView + footer;
+			const std::uint8_t* end = g_wrView + g_wrViewSize;
+			for (std::uint32_t i = 0; i < tracks; ++i) {
+				WrTrack tr;
+				std::uint32_t n = 0;
+				if (!GetStr(p, end, tr.name) || !GetStr(p, end, tr.actor) || !Get(p, end, tr.skel) || !Get(p, end, tr.count) || !Get(p, end, tr.lastSeen) ||
+					!Get(p, end, tr.off0) || !Get(p, end, n) || end - p < static_cast<std::ptrdiff_t>(n) * 12) { WrUnmap(); return false; }
+				tr.t.resize(n), tr.at.resize(n);
+				std::memcpy(tr.t.data(), p, n * 4ULL), p += n * 4ULL;
+				std::memcpy(tr.at.data(), p, n * 8ULL), p += n * 8ULL;
+				if (std::ranges::any_of(tr.at, [&](std::uint64_t a) { return a < 32 || a + tr.Floats() * 4ULL > footer; })) { WrUnmap(); return false; }
+				if (version >= 2) {
+					std::uint32_t m = 0;
+					if (!Get(p, end, m) || end - p < static_cast<std::ptrdiff_t>(m) * 20) { WrUnmap(); return false; }
+					tr.pt.resize(m), tr.pp.resize(m);
+					std::memcpy(tr.pt.data(), p, m * 4ULL), p += m * 4ULL;
+					std::memcpy(tr.pp.data(), p, m * 16ULL), p += m * 16ULL;
+				}
+				list.push_back(std::move(tr));
+			}
+			{
+				// one bomb skeleton can carry several bombs: the game reuses its pooled bomb, so a second bomb taken out after the first
+				// went off is stored on the same track (the user's take 2026-12-06: the first bomb went off in Link's hands when an enemy
+				// hit him at 6.79 s, the second came out at 7.88 s, 1.1 m away). Split such a track where it pauses and jumps, so each
+				// bomb is its own track: its stand-in goes, and its explosion is drawn, where it went off. ESTIMATES: 0.5 s, 0.3 m.
+				std::vector<WrTrack> split;
+				for (auto& tr : list) {
+					if (!((tr.name.starts_with("Obj_Bomb") && !tr.name.starts_with("Obj_BombFlower")) || tr.name.starts_with("Obj_Bombchu")) || tr.t.size() < 2 || !tr.pt.empty()) {
+						split.push_back(std::move(tr));
+						continue;
+					}
+					std::size_t from = 0;
+					auto place = [&](std::size_t i) {
+						std::array<float, 3> w{};
+						if (const float* s = WrData(tr, i)) {
+							const auto o = WrOrigin(tr, s);
+							for (int q = 0; q < 3; ++q) w[q] = s[12 + q] + (std::isfinite(o[q]) ? o[q] : 0.0F);
+						}
+						return w;
+					};
+					auto cut = [&](std::size_t to, bool last) {  // samples [from, to)
+						WrTrack part;
+						part.skel = tr.skel, part.model = tr.model, part.name = tr.name, part.actor = tr.actor, part.count = tr.count, part.off0 = tr.off0;
+						part.t.assign(tr.t.begin() + from, tr.t.begin() + to), part.at.assign(tr.at.begin() + from, tr.at.begin() + to);
+						part.lastSeen = last ? tr.lastSeen : part.t.back();
+						split.push_back(std::move(part));
+					};
+					int parts = 1;
+					for (std::size_t i = 1; i < tr.t.size(); ++i) {
+						const auto a = place(i - 1), b = place(i);
+						const float d = std::sqrt((a[0] - b[0]) * (a[0] - b[0]) + (a[1] - b[1]) * (a[1] - b[1]) + (a[2] - b[2]) * (a[2] - b[2]));
+						if (tr.t[i] - tr.t[i - 1] > 0.5F && d > 0.3F) {
+							log::Info("world replay: {} track split at {:.2f} s ({:.2f} s pause, {:.2f} m jump): one bomb went off, the game reused it for the next", tr.name, tr.t[i - 1], tr.t[i] - tr.t[i - 1], d);
+							cut(i, false), from = i, ++parts;
+						}
+					}
+					if (parts == 1) split.push_back(std::move(tr));
+					else cut(tr.t.size(), true);
+				}
+				list = std::move(split);
+				const auto deaths = WrDeaths(path);
+				int died = 0;
+				for (auto& tr : list) WrLife(tr, deaths), WrFindLoops(tr), died += deaths.contains(tr.skel);
+				if (died) log::Info("world replay: {} skeletons die in the take (their Death effect ends them there)", died);
+				int moves = 0, stills = 0;
+				for (const auto& tr : list) {
+					if (tr.loopMove.b > tr.loopMove.a) ++moves, log::Info("world replay: {} walks off camera with its own loop {:.2f}-{:.2f} s ({:.2f} m/s)", tr.name, tr.t[tr.loopMove.a], tr.t[tr.loopMove.b], tr.loopMove.speed);
+					if (tr.loopStill.b > tr.loopStill.a) ++stills, log::Info("world replay: {} idles off camera with its own loop {:.2f}-{:.2f} s", tr.name, tr.t[tr.loopStill.a], tr.t[tr.loopStill.b]);
+				}
+				if (moves || stills) log::Info("world replay: own loops for off-camera moments: {} walking, {} standing", moves, stills);
+			}
+			AcquireSRWLockExclusive(&g_wrLock);
+			g_wrTracks = std::move(list);
+			g_wrDuration = duration;
+			g_wrPath = path;
+			ReleaseSRWLockExclusive(&g_wrLock);
+			return true;
+		}
+		bool WrDynamic(std::string_view n)
+		{
+			if (n.starts_with("Obj_Heart_Piece") || n.starts_with("Obj_HeartPiece")) return false;  // (see WrIsLoot)
+			for (const char* p : { "Enemy_", "Npc_", "Dm_", "Player_", "Weapon_", "Item_", "Animal_", "Horse_", "EnvironmentalAnimal_", "Obj_Bomb", "Obj_Rupee", "Obj_Heart", "Arrow" })  // (rupees / hearts an enemy drops: the user 2026-12-04 "ground loot stays in the scene")
+				if (n.starts_with(p)) return true;
+			return false;
+		}
+		// which live skeleton draws which recorded track; the rest of the live characters are folded away
+		void WrBindUpdate()
+		{
+			// (time frozen: nothing is solved, so a pooled skeleton cannot be told from a drawn one: the matches stay as they are. A
+			// freeze during a replay bound 70 tracks to pooled skeletons, lab wr59)
+			if (g_wrBoundCount.load() >= 0 && GetTickCount64() - g_wrLastSolveTick.load() > 1000) return;
+			std::unordered_map<GuestAddress, GuestAddress> live, actorOf;
+			{
+				std::scoped_lock l(g_wrModelMutex);
+				live = g_wrModelOf;
+				actorOf = g_wrActorAt;
+			}
+			const auto actorFor = [&](GuestAddress m) { const auto it = actorOf.find(m); return it == actorOf.end() ? GuestAddress(0) : it->second; };
+			struct Live { GuestAddress skel = 0, model = 0; std::string name; std::uint32_t count = 0; std::array<float, 3> root{}; };
+			std::vector<Live> all;
+			all.reserve(live.size());
+			for (const auto& [skel, model] : live) {
+				if (Rd<GuestAddress>(model) != 0x84c28cc8 || Rd<GuestAddress>(model + 248) != skel) continue;
+				const auto count = Rd<std::uint16_t>(skel + 0x48);
+				const auto world = Rd<GuestAddress>(skel + 32);
+				if (!count || count > 1024 || !world) continue;
+				Live L{ skel, model, ModelName(model), count, {} };
+				const auto t = Rd<std::array<float, 3>>(world + 48);
+				const auto o = Rd<std::array<float, 3>>(model + 0x2D0);
+				for (int k = 0; k < 3; ++k) L.root[k] = t[k] + o[k];
+				all.push_back(std::move(L));
+			}
+			const double T = g_wrPlayT.load();
+			const ULONGLONG nowTick = GetTickCount64();
+			const auto ours = StandInActors();  // (our stand-ins are never pooled: they count as drawn even before their first solve)
+			AcquireSRWLockShared(&g_wrLock);
+			std::unordered_map<GuestAddress, WrBound> next;
+			std::vector<bool> used(g_wrTracks.size(), false);
+			std::unordered_map<GuestAddress, const Live*> byskel;
+			for (const auto& L : all) byskel[L.skel] = &L;
+			const auto fits = [&](const Live& L, std::size_t i) { return g_wrTracks[i].count == L.count && (g_wrTracks[i].name.empty() || g_wrTracks[i].name == L.name); };
+			// only tracks there about now are matched (from 1.5 s before they start: ESTIMATE), so one live skeleton can draw
+			// one arrow after another
+			const auto active = [&](std::size_t i) {
+				const auto& tr = g_wrTracks[i];
+				return (!tr.t.empty() || !tr.pt.empty()) && T >= tr.begin - 1.5 && T <= tr.end + 0.3;  // (from 1.5 s before: a stand-in spawned 1.2 s ahead is bound and kept out of sight until then)
+			};
+			// only characters, monsters, Link and items are drawn from the take: scenery (trees, doors, chests) stays the live
+			// game's. In a new session a recorded tree matched to the nearest live one moved that tree's skeleton elsewhere, and
+			// the game crashed in its skeleton update 17 ms later (lab runs wr13, wr14).
+			for (std::size_t i = 0; i < used.size(); ++i) used[i] = !active(i) || !WrDynamic(g_wrTracks[i].name);
+			for (const auto& [skel, b] : g_wrBind) {  // matches that still hold stay (no swapping round)
+				const auto it = byskel.find(skel);
+				if (b.track < 0 || it == byskel.end() || used[static_cast<std::size_t>(b.track)] || !fits(*it->second, static_cast<std::size_t>(b.track))) continue;
+				if (const auto& tr = g_wrTracks[static_cast<std::size_t>(b.track)]; WrStandInOnly(tr.name) && (tr.skel != skel || WrNeverLive(tr.name)) && !ours.contains(actorFor(it->second->model))) continue;  // (a stand-in just removed)
+				next[skel] = { b.track, it->second->model, actorFor(it->second->model) };
+				used[static_cast<std::size_t>(b.track)] = true;
+			}
+			for (std::size_t i = 0; i < g_wrTracks.size(); ++i) {  // the same skeleton as when recorded
+				if (used[i]) continue;
+				const auto it = byskel.find(g_wrTracks[i].skel);
+				if (it == byskel.end() || next.contains(it->first) || !fits(*it->second, i)) continue;
+				// (only while the game draws it: right after recording, a thrown bomb's skeleton waits unseen in the bomb pool and the
+				// track went to it, so no stand-in was spawned and the bomb was invisible; Link's sheathed sword the same, the user 2026-12-04)
+				if (!WrDrawnNow(it->first, nowTick) && !ours.contains(actorFor(it->second->model))) continue;
+				if (WrNeverLive(g_wrTracks[i].name) && !ours.contains(actorFor(it->second->model))) continue;
+				next[it->first] = { static_cast<int>(i), it->second->model, actorFor(it->second->model) };
+				used[i] = true;
+			}
+			for (std::size_t i = 0; i < g_wrTracks.size(); ++i) {  // else the nearest live one of the same model
+				if (used[i] || g_wrTracks[i].name.empty()) continue;
+				std::array<float, 3> want{};
+				if (!WrTrackRoot(g_wrTracks[i], T, want) && !WrTrackRoot(g_wrTracks[i], g_wrTracks[i].t.empty() ? 0.0 : g_wrTracks[i].t.front(), want)) continue;
+				const Live* best = nullptr;
+				float bestD = 1e30F;
+				for (const auto& L : all) {
+					const bool mine = ours.contains(actorFor(L.model));
+					if (next.contains(L.skel) || !fits(L, i) || (!WrDrawnNow(L.skel, nowTick) && !mine)) continue;
+					if (!mine && WrStandInOnly(g_wrTracks[i].name)) continue;  // (Link's own gear, Weapon_ / Item_, still goes to the live Link's)
+					const float dx = L.root[0] - want[0], dy = L.root[1] - want[1], dz = L.root[2] - want[2];
+					const float dd = dx * dx + dy * dy + dz * dz;
+					if (dd < bestD) bestD = dd, best = &L;
+				}
+				if (!best) continue;
+				next[best->skel] = { static_cast<int>(i), best->model, actorFor(best->model) };
+				used[i] = true;
+			}
+			std::unordered_set<GuestAddress> lootHide;
+			std::vector<GuestAddress> gearFold;
+			{
+				std::unordered_map<GuestAddress, std::size_t> trackOf;
+				for (std::size_t i = 0; i < g_wrTracks.size(); ++i) trackOf[g_wrTracks[i].skel] = i;
+				for (const auto& [model, actor] : actorOf) {
+					if (Rd<GuestAddress>(model) != 0x84c28cc8 || !WrIsLoot(ModelName(model)) || !(Rd<std::uint16_t>(model + 764) & 0x100)) continue;  // (pooled loot is not drawn: left alone)
+					const auto it = trackOf.find(Rd<GuestAddress>(model + 248));
+					const WrTrack* tr = it == trackOf.end() ? nullptr : &g_wrTracks[it->second];
+					// (a place is stored at least once a second, so it may last up to 1 s after it was picked up: ESTIMATE)
+					const bool there = tr && !tr->pt.empty() && T >= tr->begin - 0.05 && T <= tr->end + 1.0;
+					if (!there && !ours.contains(actor)) lootHide.insert(model);  // (our stand-in loot is the take's: left alone)
+				}
+				// the live game's own copy of a thrown / held thing the take draws with a stand-in (a sword, a bomb, an arrow) that no
+				// track draws now: hidden while the take has that model there. In a new session the live Link's own Kokiri Sword hung in
+				// the air beside the replayed one in his hand (lab wr136)
+				std::unordered_set<std::string> activeGear;
+				for (const auto& tr : g_wrTracks)
+					if ((tr.name.starts_with("Weapon_Sword") || tr.name.starts_with("Obj_Bomb") || tr.name.find("Arrow") != std::string::npos) && T >= tr.begin - 0.3 && T <= tr.end + 0.3) activeGear.insert(tr.name);
+				if (!activeGear.empty())
+					for (const auto& [model, actor] : actorOf) {
+						if (Rd<GuestAddress>(model) != 0x84c28cc8 || ours.contains(actor) || !(Rd<std::uint16_t>(model + 764) & 0x100)) continue;
+						if (!activeGear.contains(ModelName(model)) || next.contains(Rd<GuestAddress>(model + 248))) continue;
+						lootHide.insert(model);
+						gearFold.push_back(model);
+					}
+			}
+			ReleaseSRWLockShared(&g_wrLock);
+			{
+				std::scoped_lock l(g_wrLootMutex);
+				g_wrLootHide = std::move(lootHide);
+				g_wrGearFold = std::move(gearFold);
+			}
+			// (a stand-in whose track has ended, e.g. an enemy killed in the take, is folded too: it would carry on alive)
+			// folded away: live extras of a recorded kind (a second copy, a respawned enemy) and every monster the take does not
+			// account for; characters of kinds never recorded (off camera during the take) are left to the live game
+			// (a take with places (version 2) knows every character that was loaded, on camera or not: then any live character it does not
+			// account for is not in the take and is folded too: the user's village take had a man walking about on his own, 2026-12-04)
+			std::unordered_set<std::string> recorded;
+			bool takeHasPlaces = false;
+			AcquireSRWLockShared(&g_wrLock);
+			for (const auto& tr : g_wrTracks) recorded.insert(tr.name), takeHasPlaces = takeHasPlaces || !tr.pt.empty();
+			ReleaseSRWLockShared(&g_wrLock);
+			const auto character = [](const std::string& n) {
+				return n.starts_with("Npc_") || n.starts_with("Dm_Npc") || n.starts_with("Animal_") || n.starts_with("Horse_") || n.starts_with("EnvironmentalAnimal_") || n.starts_with("Enemy_");
+			};
+			int folded = 0;
+			if (g_wrFoldUnbound.load())
+				for (const auto& L : all)
+					if (!next.contains(L.skel) && WrDynamic(L.name) && (IsReplayStandIn(L.skel) || ours.contains(actorFor(L.model)) ||
+						(!PlacedByUs(L.skel) && (recorded.contains(L.name) || L.name.starts_with("Enemy_") || (takeHasPlaces && character(L.name))))))
+						next[L.skel] = { -1, L.model, 0 }, ++folded;
+			int bound = static_cast<int>(next.size()) - folded;
+			AcquireSRWLockExclusive(&g_wrLock);
+			g_wrBind = std::move(next);
+			ReleaseSRWLockExclusive(&g_wrLock);
+			if (g_wrScanGen.load() < g_wrPlayScanFrom) bound = -1;  // (not a full picture yet: the clock waits)
+			// the first full picture: are the take's skeletons still the live ones? If hardly any recorded character skeleton is alive
+			// at its recorded address under its name, the world was loaded again since (a reload of the same map is not seen by the
+			// map counter): the take's effects point at freed memory and are dropped (see g_wrMapGen)
+			if (bound >= 0 && g_wrBoundCount.load() < 0) {
+				std::size_t had = 0, alive = 0;
+				{
+					AcquireSRWLockShared(&g_wrLock);
+					for (const auto& tr : g_wrTracks) {
+						if (tr.t.size() < 20 || !(tr.name.starts_with("Npc_") || tr.name.starts_with("Enemy_") || tr.name.starts_with("Player_") || tr.name.starts_with("Animal_"))) continue;
+						++had;
+						if (const auto it = live.find(tr.skel); it != live.end() && Rd<GuestAddress>(it->second) == 0x84c28cc8 && ModelName(it->second) == tr.name) ++alive;
+					}
+					ReleaseSRWLockShared(&g_wrLock);
+				}
+				std::scoped_lock l(g_wrEmitMutex);
+				if (had >= 4 && alive * 4 < had && !g_wrEmits.empty() && g_wrEmitsSame) {
+					log::Info("world replay: only {} of the take's {} characters are the same live skeletons: the world was loaded since", alive, had);
+					WrEmitsToTranslated("the world was loaded since the take");
+				}
+			}
+			if (bound != g_wrBoundCount.load() || folded != g_wrFoldCount.load())
+				log::Info("world replay: {} of {} recorded skeletons drawn by live ones, {} live characters folded away ({} live skeletons)", bound, g_wrTracks.size(), folded, all.size());
+			g_wrBoundCount = bound, g_wrFoldCount = folded;  // (-1 until the first full scan)
+		}
+	}
+
+	// the game's current map (Longshot's own hos_oot_current_map: false while it is not known, e.g. during a load)
+	std::string WorldReplayCurrentMap()
+	{
+		using Fn = bool (*)(char*, std::size_t);
+		static Fn fn = [] {
+			auto* f = ModuleSymbol(GetModuleHandleW(nullptr), "hos_oot_current_map", false);
+			if (!f) f = ModuleSymbol(GetModuleHandleW(nullptr), "game_current_map", false);  // (Longshot 4.0's name, same (buffer, size) -> bool)
+			return reinterpret_cast<Fn>(f);
+		}();
+		char buf[128]{};
+		if (!fn || !fn(buf, sizeof buf - 1)) return {};
+		return std::string(buf, strnlen(buf, sizeof buf - 1));
+	}
+	namespace { std::string g_wrRecMap, g_wrTakeMap; std::atomic<bool> g_wrMapChanged{ false }; double g_wrRecClock = -1, g_wrTakeClock = -1; }
+	bool WorldReplayMapChanged() { return g_wrMapChanged.load(); }
+	std::string WorldReplayTakeMap() { return g_wrTakeMap; }
+	double WorldReplayTakeClock() { return g_wrTakeClock; }
+	bool IsLongshot() { return g_longshot; }
+	bool WorldReplayRecord(const std::filesystem::path& a_file)
+	{
+		if (!g_longshot || !InstallSceneJointHook()) return false;
+		WrInstallBindHook();
+		WrInstallEffectHooks();
+		InstallNativeSpotHook();  // (also the effect matrix hook: Navi's glow records are found while the take records, so a replay can move them)
+		{
+			std::scoped_lock l(g_wrEmitMutex);
+			g_wrEmits.clear();
+		}
+		if (g_wrState.load() == 2) WorldReplayPlay(false);
+		if (g_wrState.load() == 1) WorldReplayStopRecording();
+		WrUnmap();
+		std::error_code ec;
+		std::filesystem::create_directories(a_file.parent_path(), ec);
+		const HANDLE f = CreateFileW(a_file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+		if (f == INVALID_HANDLE_VALUE) return false;
+		const std::uint8_t header[32]{};
+		if (!WrWriteAll(f, header, sizeof header)) { CloseHandle(f); return false; }
+		AcquireSRWLockExclusive(&g_wrLock);
+		g_wrTracks.clear(), g_wrRecIndex.clear(), g_wrBind.clear(), g_wrBuf.clear();
+		g_wrBuf.reserve(8u << 20);
+		g_wrFile = f, g_wrSize = 32, g_wrFull = false, g_wrPath = a_file, g_wrDuration = 0; g_wrRecMap = WorldReplayCurrentMap(), g_wrMapChanged = false, g_wrRecGen = g_wrMapGen.load(); if (!ClockSeconds(g_wrRecClock)) g_wrRecClock = -1;
+		g_wrT0 = WrNow();
+		g_wrState = 1;
+		ReleaseSRWLockExclusive(&g_wrLock);
+		{
+			std::scoped_lock l(g_wrModelMutex);
+			g_wrModelOf.clear(), g_wrActorOf.clear(), g_wrActorAt.clear();
+		}
+		g_wrSolves = 0;
+		log::Info("world replay: recording '{}'", a_file.string());
+		return true;
+	}
+	void WorldReplayStopRecording()
+	{
+		if (g_wrState.load() != 1) return;
+		AcquireSRWLockExclusive(&g_wrLock);
+		g_wrState = 0;
+		g_wrDuration = static_cast<float>(WrNow() - g_wrT0);
+		ReleaseSRWLockExclusive(&g_wrLock);
+		WrFlush(true);
+		std::vector<std::uint8_t> foot;
+		std::uint64_t samples = 0;
+		{
+			std::scoped_lock l(g_wrModelMutex);
+			for (auto& tr : g_wrTracks)
+				if (const auto it = g_wrActorOf.find(tr.model); tr.model && it != g_wrActorOf.end()) tr.actor = it->second;
+		}
+		for (auto& tr : g_wrTracks) {
+			if (tr.skipped && !tr.last.empty() && !tr.t.empty() && tr.lastSeen > tr.t.back()) {  // (still until its end)
+				const std::size_t bytes = tr.last.size() * 4;
+				if (WrWriteAll(g_wrFile, tr.last.data(), bytes)) tr.t.push_back(tr.lastSeen), tr.at.push_back(g_wrSize), g_wrSize += bytes;
+			}
+			PutStr(foot, tr.name), PutStr(foot, tr.actor);
+			Put(foot, tr.skel), Put(foot, tr.count), Put(foot, tr.lastSeen), Put(foot, tr.off0);
+			Put(foot, static_cast<std::uint32_t>(tr.t.size()));
+			foot.insert(foot.end(), reinterpret_cast<const std::uint8_t*>(tr.t.data()), reinterpret_cast<const std::uint8_t*>(tr.t.data() + tr.t.size()));
+			foot.insert(foot.end(), reinterpret_cast<const std::uint8_t*>(tr.at.data()), reinterpret_cast<const std::uint8_t*>(tr.at.data() + tr.at.size()));
+			Put(foot, static_cast<std::uint32_t>(tr.pt.size()));  // (version 2: the actor's path)
+			foot.insert(foot.end(), reinterpret_cast<const std::uint8_t*>(tr.pt.data()), reinterpret_cast<const std::uint8_t*>(tr.pt.data() + tr.pt.size()));
+			foot.insert(foot.end(), reinterpret_cast<const std::uint8_t*>(tr.pp.data()), reinterpret_cast<const std::uint8_t*>(tr.pp.data() + tr.pp.size()));
+			samples += tr.t.size();
+		}
+		const std::uint64_t footerAt = g_wrSize;
+		bool ok = WrWriteAll(g_wrFile, foot.data(), foot.size());
+		std::uint8_t header[32]{};
+		const std::uint32_t tracks = static_cast<std::uint32_t>(g_wrTracks.size());
+		std::memcpy(header, &kWrMagic, 4), std::memcpy(header + 4, &kWrVersion, 4), std::memcpy(header + 8, &footerAt, 8);
+		std::memcpy(header + 16, &g_wrDuration, 4), std::memcpy(header + 20, &tracks, 4);
+		LARGE_INTEGER zero{};
+		ok = ok && SetFilePointerEx(g_wrFile, zero, nullptr, FILE_BEGIN) && WrWriteAll(g_wrFile, header, sizeof header);
+		CloseHandle(g_wrFile);
+		g_wrFile = INVALID_HANDLE_VALUE;
+		log::Info("world replay: take saved '{}' ({}): {:.1f} s, {} skeletons, {} samples, {:.1f} MB{}", g_wrPath.string(), ok ? "ok" : "FAILED", g_wrDuration, tracks, samples,
+			static_cast<double>(footerAt + foot.size()) / 1048576.0, g_wrFull ? " (stopped at the size limit)" : "");
+		if (ok) WrSaveEmits(g_wrPath);
+		if (ok && !g_wrRecMap.empty()) {  // (a take plays only in the map it was recorded in: <take>.map)
+			auto f = g_wrPath;
+			f.replace_extension(L".map");
+			std::ofstream o(f);
+			o << g_wrRecMap << "\n";
+			if (g_wrRecClock >= 0) o << std::format("clock {:.0f}\n", g_wrRecClock);  // (the time of day when the take began)
+		}
+		if (ok) WrLoad(g_wrPath);
+	}
+	void WorldReplayClose()
+	{
+		if (g_wrState.load() == 2) WorldReplayPlay(false);
+		if (g_wrState.load() == 1) return;
+		AcquireSRWLockExclusive(&g_wrLock);
+		g_wrTracks.clear(), g_wrBind.clear();
+		WrUnmap();
+		g_wrPath.clear();
+		ReleaseSRWLockExclusive(&g_wrLock);
+	}
+	bool WorldReplayOpen(const std::filesystem::path& a_file)
+	{
+		if (g_wrState.load() == 1) return false;
+		const bool was = g_wrState.load() == 2;
+		if (was) WorldReplayPlay(false);
+		const bool same = g_wrPath == a_file && g_wrView;
+		const bool ok = same || WrLoad(a_file);
+		g_wrTakeMap.clear();
+		{
+			auto f = a_file;
+			f.replace_extension(L".map");
+			std::ifstream in(f);
+			std::getline(in, g_wrTakeMap);
+			g_wrTakeClock = -1;
+			for (std::string line; std::getline(in, line);)
+				if (line.starts_with("clock ")) { double v = -1; if (std::istringstream(line.substr(6)) >> v && v >= 0 && v < 86400) g_wrTakeClock = v; }
+		}
+		log::Info("world replay: opened '{}' -> {} ({} skeletons, {:.1f} s, map '{}')", a_file.string(), ok, g_wrTracks.size(), g_wrDuration, g_wrTakeMap);
+		return ok;
+	}
+	void WorldReplayPlay(bool a_on)
+	{
+		if (a_on) {
+			if (g_wrState.load() == 1 || !g_wrView || g_wrTracks.empty() || !InstallSceneJointHook()) return;
+			WrInstallBindHook();
+			WrInstallEffectHooks();
+			g_wrEmitLastT = -1, g_wrEmitFired = 0, g_wrEmitSkipped = 0, g_wrEmitMoved = 0;
+			g_wrPlayT = 0, g_wrPaused = false, g_wrLastPresent = WrNow(), g_wrBindAt = 0;
+			{
+				std::scoped_lock l(g_wrSolvedMutex);
+				g_wrSolvedAt.clear();
+			}
+			{
+				std::scoped_lock l(g_wrBaseMutex);
+				g_wrBase.clear();
+			}
+			g_wrWrites = 0, g_wrFolds = 0, g_wrPathWrites = 0, g_wrBoundCount = -1, g_wrFoldCount = -1;
+			g_wrScanAt = 0;
+			g_wrPlayScanFrom = g_wrScanGen.load() + (g_wrScanBusy.load() ? 2 : 1);  // (a scan already running may have started before)
+			WrMaybeScan(1500);
+			g_wrState = 2;
+			log::Info("world replay: playing '{}'", g_wrPath.string());
+		} else if (g_wrState.load() == 2) {
+			AcquireSRWLockExclusive(&g_wrLock);
+			g_wrState = 0;
+			g_wrBind.clear();
+			ReleaseSRWLockExclusive(&g_wrLock);
+			{
+				std::scoped_lock l(g_wrLootMutex);
+				g_wrLootHide.clear();
+				g_wrGearFold.clear();  // (put back from Link's next update)
+			}
+			log::Info("world replay: stopped at {:.2f} s ({} writes, {} folds)", g_wrPlayT.load(), g_wrWrites.load(), g_wrFolds.load());
+		}
+	}
+	void WorldReplayPause(bool a_paused) { g_wrPaused = a_paused; }
+	void WorldReplaySpeed(float a_speed) { g_wrSpeed = std::clamp(a_speed, 0.0F, 4.0F); }
+	void WorldReplayLoop(bool a_loop) { g_wrLoop = a_loop; }
+	void WorldReplaySeek(double a_t) { g_wrPlayT = std::clamp(a_t, 0.0, static_cast<double>(g_wrDuration)); }
+	bool WorldReplayScanned() { return g_wrScanGen.load() >= g_wrPlayScanFrom; }
+	std::vector<WorldReplayBurst> WorldReplayBursts(float a_window)
+	{
+		// (a bomb's explosion is not one of the effects the take can play again: it is not made through the emit calls that are
+		// recorded, and recorded effects only play in the session that recorded them. Its track ends where it went off: the user's
+		// take test2, Obj_Bomb from 2.80 to 7.82 s of 25.4 s, carried and thrown)
+		std::vector<WorldReplayBurst> out;
+		if (g_wrState.load() != 2) return out;
+		const double T = g_wrPlayT.load();
+		std::unordered_set<GuestAddress> deathPlays;  // skeletons whose own death effect is among the effects that play
+		{
+			std::scoped_lock l(g_wrEmitMutex);
+			for (const auto& e : g_wrEmits)
+				if (e.ownerSkel && (std::string_view(e.name).starts_with("Death_Start") || std::string_view(e.name).starts_with("Death_Disappear"))) deathPlays.insert(e.ownerSkel);
+		}
+		AcquireSRWLockShared(&g_wrLock);
+		// a lit bomb (the user 2026-12-06: "bomb has no animation, it should have a flame on the top and glow red as it is about to
+		// blow up"): its fuse tip (the last of its 4 joints, 0.4 m above its middle) and its middle each frame it is there, and how
+		// long until it goes off (-1: it does not go off in the take). Its fuse spark and red flash are the game's own effects and
+		// material, made by calls that cannot be played again in another session, so photomode draws its own (Photomode.cpp)
+		for (const auto& tr : g_wrTracks) {
+			if (!(tr.name.starts_with("Obj_Bomb") && !tr.name.starts_with("Obj_BombFlower")) || tr.t.size() < 2 || T < tr.begin || T > tr.t.back()) continue;
+			auto it = std::upper_bound(tr.t.begin(), tr.t.end(), static_cast<float>(T));
+			const std::size_t i = it == tr.t.begin() ? 0 : static_cast<std::size_t>(it - tr.t.begin()) - 1;
+			const float* s = WrData(tr, i);
+			if (!s || tr.count < 2) continue;
+			const auto o = WrOrigin(tr, s);
+			const auto at = [&](std::uint32_t j) {
+				const float* m = s + 16 * std::min(j, tr.count - 1);
+				return std::array<float, 3>{ m[12] + (std::isfinite(o[0]) ? o[0] : 0.0F), m[13] + (std::isfinite(o[1]) ? o[1] : 0.0F), m[14] + (std::isfinite(o[2]) ? o[2] : 0.0F) };
+			};
+			const auto tip = at(tr.count - 1), mid = at(1);
+			const double end = tr.t.back();
+			const float left = end > g_wrDuration - 0.3 ? -1.0F : static_cast<float>(end - T);
+			out.push_back({ { tip[0], tip[2], tip[1] }, left, 2, { mid[0], mid[2], mid[1] } });
+		}
+		for (const auto& tr : g_wrTracks) {
+			if (!(tr.name.starts_with("Obj_Bomb") && !tr.name.starts_with("Obj_BombFlower")) || tr.t.empty()) continue;
+			const double end = tr.t.back();
+			if (end > g_wrDuration - 0.3 || T < end || T > end + a_window) continue;
+			std::array<float, 3> root{};
+			if (!WrTrackRoot(tr, end, root)) continue;
+			out.push_back({ { root[0], root[2], root[1] }, static_cast<float>(T - end), 0 });
+		}
+		// an enemy's death, when the take's own effects do not play (another game session or map visit: their recorded arguments
+		// point at that session's memory): a puff of smoke where it died, so it does not just vanish
+		for (const auto& tr : g_wrTracks) {
+			if (deathPlays.contains(tr.skel) || tr.died < 0 || !tr.name.starts_with("Enemy_") || T < tr.died - 0.05 || T > tr.died + a_window) continue;
+			std::array<float, 3> root{};
+			if (!WrTrackRoot(tr, std::max(static_cast<double>(tr.begin), static_cast<double>(tr.died) - 0.05), root)) continue;
+			out.push_back({ { root[0], root[2], root[1] }, static_cast<float>(std::max(0.0, T - tr.died)), 1 });
+		}
+		ReleaseSRWLockShared(&g_wrLock);
+		return out;
+	}
+
+	std::vector<WorldReplayStandIn> WorldReplayStandIns(double a_ahead)
+	{
+		if (g_wrScanGen.load() < g_wrPlayScanFrom) return {};  // (not before a full scan of today's skeletons)
+		// (time frozen: nothing is solved, so nothing tells a drawn skeleton from a pooled one: the stand-ins stay as they are)
+		if (GetTickCount64() - g_wrLastSolveTick.load() > 1000) return {};
+		if (g_wrBoundCount.load() < 0) return {};  // (no matches made yet: every recorded copy would count as missing, lab wr62)
+		// per model: how many recorded copies are there now (or start within a_ahead: a stand-in takes about a second to
+		// appear), against the live ones that are not our stand-ins. Asked again and again while the take plays, so a stand-in
+		// is there only while its recorded character is (the user 2026-12-04: "bomb appears at the very beginning", "killed
+		// enemies dont disappear", and the restarts each round of stand-ins caused)
+		const double T = g_wrPlayT.load();
+		std::map<std::string, WorldReplayStandIn> info;
+		std::map<std::string, std::uint32_t>      counts;
+		std::map<std::string, float>              firstAt;
+		AcquireSRWLockShared(&g_wrLock);
+		for (const auto& tr : g_wrTracks) {
+			// (a skeleton seen for a moment at the edge of the view, a bird in one frame: no copy spawned for it. ESTIMATE: 0.25 s)
+			// (a flock seen for a moment in the distance gave 13 Cucco stand-ins at once, the user's take 2026-12-04: at least 20 samples
+			// over half a second, ESTIMATE. Loot is never animated: its place path counts instead)
+			const bool loot = WrIsLoot(tr.name) && tr.pt.size() >= 3;
+			if (tr.name.empty() || !WrDynamic(tr.name) || tr.name.starts_with("Player_") || (!loot && (tr.t.size() < 20 || tr.lastSeen - tr.t.front() < 0.5F))) continue;
+			auto& in = info[tr.name];
+			in.model = tr.name;
+			// (a bomb: its actor pack Item_Bomb spawns a lit pickup that rolls away downhill; the model's own pack Obj_Bomb is a bomb that
+			// stays where it is put, lab wr61)
+			if (in.pack.empty()) in.pack = tr.actor.empty() || tr.name.starts_with("Obj_Bomb") ? tr.name : tr.actor;
+			counts[tr.name] = tr.count;
+			// (looping: the start of the take is ahead too, near its end)
+			// (things thrown or dropped, a bomb, a rupee: spawned at their moment, at their recorded place; spawned ahead, a bomb lay on
+			// the ground by Link before he pulled it, lab wr71)
+			// (now that items are driven every frame a stand-in bomb waits 600 m down until its moment: spawned at the moment, it showed at
+			// its spawn place for the half second before it was matched, lab wr83. Loot is not driven: still at its moment)
+			const double ahead = loot ? 0.05 : a_ahead;
+			const bool wrapAhead = g_wrLoop && T + ahead > g_wrDuration && T + ahead - g_wrDuration >= tr.begin - 0.05 && tr.begin < ahead;
+			if ((T < tr.begin - ahead || T > tr.end + 0.3) && !wrapAhead) continue;
+			++in.count;
+			std::array<float, 3> root{};
+			const double at = T > tr.end ? static_cast<double>(tr.begin) : std::clamp(T, static_cast<double>(tr.begin), static_cast<double>(tr.end));
+			if ((!firstAt.contains(tr.name) || tr.begin < firstAt[tr.name]) && WrTrackRoot(tr, at, root))
+				in.position = { root[0], root[2], root[1] }, firstAt[tr.name] = tr.begin;
+		}
+		ReleaseSRWLockShared(&g_wrLock);
+		const auto ours = StandInActors();
+		std::unordered_map<GuestAddress, GuestAddress> actorOf;
+		{
+			std::scoped_lock l(g_wrModelMutex);
+			actorOf = g_wrActorAt;
+		}
+		// live copies: tracks there now that a live skeleton (not one of ours) draws. Counting every drawn skeleton of the model let the
+		// count swing as the game's own copies came and went, and the stand-ins were removed and spawned again over and over (lab wr60)
+		std::map<std::string, int> live;
+		AcquireSRWLockShared(&g_wrLock);
+		for (const auto& [skel, b] : g_wrBind) {
+			if (b.track < 0 || static_cast<std::size_t>(b.track) >= g_wrTracks.size()) continue;
+			const auto& tr = g_wrTracks[static_cast<std::size_t>(b.track)];
+			if (!info.contains(tr.name) || T < tr.begin - a_ahead || T > tr.end + 0.3) continue;
+			if (const auto a = actorOf.find(b.model); a != actorOf.end() && ours.contains(a->second)) continue;
+			if (WrStandInOnly(tr.name) && (tr.skel != skel || WrNeverLive(tr.name))) continue;  // (a stand-in just removed, still in the world for a moment)
+			++live[tr.name];
+		}
+		ReleaseSRWLockShared(&g_wrLock);
+		std::vector<WorldReplayStandIn> out;
+		for (auto& [name, in] : info) {
+			in.present = in.count;
+			in.count -= live[name];  // (0 or less: no stand-in of this model wanted now)
+			out.push_back(std::move(in));
+		}
+		return out;
+	}
+	void WorldReplayRescan() { g_wrScanAt = 0, WrMaybeScan(0); }
+	bool WorldReplayTrackPlace(const std::string& a_prefix, std::array<float, 3>& a_out)
+	{
+		const double T = g_wrPlayT.load();
+		AcquireSRWLockShared(&g_wrLock);
+		bool ok = false;
+		std::size_t most = 0;  // (the track with the most poses there now: Link has empty copies, a menu Link and such)
+		for (const auto& tr : g_wrTracks) {
+			std::array<float, 3> at{};
+			if (tr.name.starts_with(a_prefix) && T >= tr.begin && T <= tr.end && tr.t.size() >= most && WrTrackRoot(tr, T, at)) ok = true, most = tr.t.size(), a_out = at;
+		}
+		// (outside every copy's span, e.g. past the take's end or before his first pose: the copy with the most poses, held at its
+		// nearest end. Before, focus on Link fell back to the live player there, who stands where the take was started; the user
+		// 2026-12-07: "focus on link might be focusing on the live player character and not link in the video")
+		if (!ok) {
+			const WrTrack* best = nullptr;
+			for (const auto& tr : g_wrTracks)
+				if (tr.name.starts_with(a_prefix) && !tr.t.empty() && (!best || tr.t.size() > best->t.size())) best = &tr;
+			std::array<float, 3> at{};
+			if (best) {
+				const double lo = std::max(static_cast<double>(best->begin), static_cast<double>(best->t.front()));
+				const double hi = std::max(lo, std::min(static_cast<double>(best->end), static_cast<double>(best->t.back())));
+				if (WrTrackRoot(*best, std::clamp(T, lo, hi), at)) ok = true, a_out = at;
+			}
+		}
+		ReleaseSRWLockShared(&g_wrLock);
+		return ok;
+	}
+	int WorldReplayNearestTrack(const std::array<float, 3>& a_game, float a_maxH, float a_below, float a_above, std::string& a_name)
+	{
+		const double T = g_wrPlayT.load();
+		AcquireSRWLockShared(&g_wrLock);
+		int best = -1;
+		float bestD = a_maxH;
+		for (std::size_t i = 0; i < g_wrTracks.size(); ++i) {
+			const auto& tr = g_wrTracks[i];
+			std::array<float, 3> at{};
+			if (T < tr.begin - 0.05 || T > tr.end + 0.05 || !WrTrackRoot(tr, T, at)) continue;
+			const float dy = a_game[1] - at[1];
+			if (dy < -a_below || dy > a_above) continue;
+			const float h = std::hypot(a_game[0] - at[0], a_game[2] - at[2]);
+			if (h <= bestD) bestD = h, best = static_cast<int>(i), a_name = tr.name;
+		}
+		ReleaseSRWLockShared(&g_wrLock);
+		return best;
+	}
+	bool WorldReplayTrackIndexPlace(int a_track, std::array<float, 3>& a_out)
+	{
+		const double T = g_wrPlayT.load();
+		AcquireSRWLockShared(&g_wrLock);
+		bool ok = false;
+		if (a_track >= 0 && static_cast<std::size_t>(a_track) < g_wrTracks.size()) {
+			const auto& tr = g_wrTracks[static_cast<std::size_t>(a_track)];
+			ok = WrTrackRoot(tr, T, a_out);
+			if (!ok && !tr.t.empty()) {  // (outside its span: held at its nearest end)
+				const double lo = std::max(static_cast<double>(tr.begin), static_cast<double>(tr.t.front()));
+				const double hi = std::max(lo, std::min(static_cast<double>(tr.end), static_cast<double>(tr.t.back())));
+				ok = WrTrackRoot(tr, std::clamp(T, lo, hi), a_out);
+			}
+		}
+		ReleaseSRWLockShared(&g_wrLock);
+		return ok;
+	}
+	bool WorldActorPlace(std::uint64_t a_actor, std::array<float, 3>& a_out)
+	{
+		if (!g_base || !a_actor || Rd<GuestAddress>(a_actor) != 0x84b45e18) return false;
+		const auto p = Rd<std::array<float, 3>>(a_actor + 796);
+		if (!std::ranges::all_of(p, [](float v) { return std::isfinite(v) && std::abs(v) < 1e5F; })) return false;
+		a_out = { p[0], p[2], p[1] };
+		return true;
+	}
+	WorldReplayInfo WorldReplayStatus()
+	{
+		WorldReplayInfo i;
+		i.state = g_wrState.load();
+		i.time = i.state == 1 ? WrNow() - g_wrT0 : g_wrPlayT.load();
+		i.duration = g_wrDuration;
+		i.paused = g_wrPaused, i.speed = g_wrSpeed, i.loop = g_wrLoop;
+		i.tracks = static_cast<int>(g_wrTracks.size());
+		i.bound = std::max(0, g_wrBoundCount.load()), i.folded = std::max(0, g_wrFoldCount.load());
+		i.bytes = i.state == 1 ? g_wrSize : g_wrViewSize;
+		i.file = g_wrPath;
+		i.loaded = g_wrView != nullptr;
+		return i;
+	}
+	// once a present: the recording's file is written in big pieces; the replay clock moves and the matches are kept fresh
+	void WorldReplayPresent()
+	{
+		{  // map loads (see g_wrMapGen)
+			static ULONGLONG genAt = 0;
+			static std::string genMap;
+			if (const auto tick = GetTickCount64(); tick >= genAt) {
+				genAt = tick + 250;
+				if (auto map = WorldReplayCurrentMap(); map != genMap) {
+					genMap = std::move(map);
+					const int gen = ++g_wrMapGen;
+					std::scoped_lock l(g_wrEmitMutex);
+					if (g_wrEmitsGen >= 0 && g_wrEmitsGen != gen && !g_wrEmits.empty() && g_wrEmitsSame) WrEmitsToTranslated("a map load");
+				}
+			}
+		}
+		const int state = g_wrState.load(std::memory_order_relaxed);
+		if (state == 1) {
+			// (a load: everything after it is another map, drawn in this one as a white void, lab wr97; the take ends there)
+			static ULONGLONG mapAt = 0;
+			if (const auto tick = GetTickCount64(); tick >= mapAt) {
+				mapAt = tick + 250;
+				const auto map = WorldReplayCurrentMap();
+				if (g_wrRecMap.empty()) g_wrRecMap = map;
+				else if (!map.empty() && map != g_wrRecMap && !g_wrMapChanged.exchange(true)) log::Info("world replay: the map changed from '{}' to '{}' during the take", g_wrRecMap, map);
+			}
+			WrFlush(false);
+			WrMaybeScan(3000);  // (the actors' pack names, for stand-ins, and the actors whose paths are kept)
+			static ULONGLONG placeAt = 0;
+			if (const auto tick = GetTickCount64(); tick >= placeAt) placeAt = tick + 50, WrSamplePlaces();
+			if (const int fv = g_wrForceVis.load(); fv) {
+				std::vector<std::pair<GuestAddress, GuestAddress>> list;
+				{
+					std::scoped_lock l(g_wrModelMutex);
+					list.assign(g_wrActorAt.begin(), g_wrActorAt.end());
+				}
+				// 64: model +0x18 looks like a frame stamp that runs only while the model is seen (lab wr105 dumps: 9060 -> 9183 seen,
+				// still once unseen): every character model gets the newest stamp of any model
+				std::uint32_t stampMax = 0;
+				if (fv & 64) for (const auto& [m, a] : list) if (Rd<GuestAddress>(m) == 0x84c28cc8) stampMax = std::max(stampMax, Rd<std::uint32_t>(m + 0x18));
+				for (const auto& [m, a] : list) {
+					if ((fv & 64) && stampMax && Rd<GuestAddress>(a) == 0x84b45e18 && Rd<GuestAddress>(m) == 0x84c28cc8 && Rd<std::uint32_t>(m + 0x18) + 1000 > stampMax && Rd<std::uint32_t>(m + 0x18) < stampMax)
+						Wr<std::uint32_t>(m + 0x18, stampMax);
+					// 128: the seen state byte at model +0x19 and actor +0x4b1 (lab wr150: 0x23 seen, 0x25 not seen; bit 1 seen, bit 2 not)
+					if ((fv & 128) && Rd<GuestAddress>(a) == 0x84b45e18 && Rd<GuestAddress>(m) == 0x84c28cc8) {
+						for (const GuestAddress at : { m + 0x19, a + 0x4b1 }) {
+							const auto f = Rd<std::uint8_t>(at);
+							if ((f & 0x04) && !(f & 0x02)) Wr<std::uint8_t>(at, static_cast<std::uint8_t>((f & ~0x04) | 0x02));
+						}
+					}
+					if (Rd<GuestAddress>(a) != 0x84b45e18 || Rd<GuestAddress>(m) != 0x84c28cc8 || !(Rd<std::uint16_t>(m + 764) & 0x100)) continue;
+					if ((fv & 1) && Rd<std::uint8_t>(a + 0x2c) == 5) Wr<std::uint8_t>(a + 0x2c, 4);
+					if (fv & 2) { const auto f = Rd<std::uint8_t>(a + 0x31); if (f & 0x80) Wr<std::uint8_t>(a + 0x31, static_cast<std::uint8_t>(f & 0x7f)); }
+					// 16 / 32: the actor bits that differ between seen and unseen NPCs (lab wr105: +0x4b0 bit 6 set when seen, +0x4b1 bit 2 set when not)
+					if (fv & 16) { const auto f = Rd<std::uint8_t>(a + 0x4b0); if (!(f & 0x40)) Wr<std::uint8_t>(a + 0x4b0, static_cast<std::uint8_t>(f | 0x40)); }
+					if (fv & 32) { const auto f = Rd<std::uint8_t>(a + 0x4b1); if (f & 0x04) Wr<std::uint8_t>(a + 0x4b1, static_cast<std::uint8_t>(f & ~0x04)); }
+					// 4: the model unit's "solve every update" bit (unit = model - 0x2a0, the x0 guest f_802cf7f0 gets, lab wr102; byte +576 bit 0,
+					// which f_802cf7f0 and its caller f_82c415e0 test beside each model's changed flag)
+					if (fv & 4) {
+						const GuestAddress unit = m - 0x2a0;
+						const auto n = Rd<std::int32_t>(unit + 48);
+						const auto list0 = n > 0 && n < 64 ? Rd<GuestAddress>(unit + 56) : 0;
+						if (const auto e0 = list0 ? Rd<GuestAddress>(list0) : 0; e0 && Rd<GuestAddress>(e0) == m) {  // ([unit+56] = entries, [entry] = model, as f_802cf7f0 reads them)
+						 const auto f = Rd<std::uint8_t>(unit + 576); if (!(f & 1)) Wr<std::uint8_t>(unit + 576, static_cast<std::uint8_t>(f | 1)); }
+					}
+				}
+			}
+			if (g_wrForceVis.load() & 8) {  // lab: do characters the game does not solve still get new local joints? (a checksum a second)
+				static ULONGLONG at = 0;
+				if (const auto tick = GetTickCount64(); tick >= at) {
+					at = tick + 1000;
+					std::vector<std::pair<GuestAddress, GuestAddress>> list;
+					{
+						std::scoped_lock l(g_wrModelMutex);
+						list.assign(g_wrActorAt.begin(), g_wrActorAt.end());
+					}
+					std::string out;
+					int n = 0;
+					for (const auto& [m, a] : list) {
+						if (n >= 6 || Rd<GuestAddress>(m) != 0x84c28cc8 || !ModelName(m).starts_with("Npc_Hylia")) continue;
+						const auto skel = Rd<GuestAddress>(m + 248);
+						const auto count = skel ? Rd<std::uint16_t>(skel + 0x48) : 0;
+						const auto locals = skel ? Rd<GuestAddress>(skel + 24) : 0;
+						if (!count || !locals) continue;
+						std::uint64_t h = 1469598103934665603ULL;
+						for (std::uint32_t j = 0; j < std::min<std::uint32_t>(count, 40); ++j)
+							for (int k = 0; k < 12; ++k) h = (h ^ Rd<std::uint32_t>(locals + j * 96ULL + 32 + k * 4ULL)) * 1099511628211ULL;
+						out += std::format(" a{:x}:{:08x}{}", a, static_cast<std::uint32_t>(h), WrSolvedLately(skel, GetTickCount64()) ? "s" : "-");
+						++n;
+					}
+					log::Info("world replay: locals{}", out);
+				}
+			}
+			if (g_wrFull) WorldReplayStopRecording();
+			return;
+		}
+		if (state != 2) return;
+		const double now = WrNow();
+		const double dt = std::clamp(now - g_wrLastPresent, 0.0, 0.25);
+		g_wrLastPresent = now;
+		double T = g_wrPlayT.load();
+		if (!g_wrPaused && g_wrBoundCount.load() >= 0 && g_wrScanGen.load() >= g_wrPlayScanFrom) {  // (held at the start until matched)
+			T += dt * g_wrSpeed;
+			if (T > g_wrDuration) {
+				if (g_wrLoop && g_wrDuration > 0.1F) T = std::fmod(T, static_cast<double>(g_wrDuration));
+				else T = g_wrDuration, g_wrPaused = true;
+			}
+			g_wrPlayT = T;
+		}
+		WrMaybeScan(1500);
+		const auto tick = GetTickCount64();
+		if (tick >= g_wrBindAt) {
+			g_wrBindAt = tick + 400;
+			WrBindUpdate();
+		}
+		WrNaviGlowTick();
+		WrDriveItems(2);  // (and once a present: a stand-in sword's own update moved it off the hand after the game-thread writes, lab wr82)
+		if (g_wrWatchLeft.load() > 0) {
+			--g_wrWatchLeft;
+			AcquireSRWLockShared(&g_wrLock);
+			int best = -1;
+			for (std::size_t i = 0; i < g_wrTracks.size(); ++i) {
+				const auto& tr = g_wrTracks[i];
+				if (tr.name.starts_with(g_wrWatch) && T >= tr.begin && T <= tr.end && (best < 0 || tr.t.size() > g_wrTracks[static_cast<std::size_t>(best)].t.size())) best = static_cast<int>(i);
+			}
+			std::string line = std::format("watch T {:.3f} track {}", T, best);
+			if (best >= 0) {
+				std::array<float, 3> want{};
+				WrTrackRoot(g_wrTracks[static_cast<std::size_t>(best)], T, want);
+				line += std::format(" want {:.2f} {:.2f} {:.2f}", want[0], want[1], want[2]);
+				for (const auto& [skel, b] : g_wrBind) {
+					if (b.track != best || !b.model) continue;
+					const auto world = Rd<GuestAddress>(skel + 32);
+					std::array<float, 3> root{}, sph{};
+					if (world) SafeCopy(root.data(), g_base + world + 48, 12);
+					SafeCopy(sph.data(), g_base + b.model + 0x68, 12);
+					const auto off = Rd<std::array<float, 3>>(b.model + 0x2D0);
+					std::array<float, 4> ap{};
+					const bool hasAp = b.actor && WrActorPlace(b.actor, ap);
+					line += std::format(" | skel 0x{:x} '{}' flags 0x{:x} root+org {:.2f} {:.2f} {:.2f} sphere {:.2f} {:.2f} {:.2f} r {:.2f} actor {} {:.2f} {:.2f} {:.2f} solved {}", skel, ModelName(b.model), Rd<std::uint16_t>(b.model + 764),
+						root[0] + off[0], root[1] + off[1], root[2] + off[2], sph[0], sph[1], sph[2], Rd<float>(b.model + 0x74), hasAp, ap[0], ap[1], ap[2], WrSolvedLately(skel, tick));
+				}
+			}
+			ReleaseSRWLockShared(&g_wrLock);
+			log::Info("world replay: {}", line);
+		}
+	}
+	int InputMovie(int a_what, const std::string& a_file, std::string* a_status)
+	{
+		if (!g_longshot) return -100;
+		const HMODULE exe = GetModuleHandleW(nullptr);
+		const char*   names[] = { "hos_input_record_start", "hos_input_record_stop", "hos_input_play_start", "hos_input_play_stop", "hos_input_movie_status" };
+		if (a_what < 0 || a_what > 4) return -100;
+		auto* fn = ModuleSymbol(exe, names[a_what], false);
+		if (!fn) return -101;
+		const char* file = a_file.empty() ? nullptr : a_file.c_str();
+		switch (a_what) {
+		case 0: return reinterpret_cast<int (*)(const char*, int)>(fn)(file, 0);
+		case 1: reinterpret_cast<void (*)()>(fn)(); return 0;
+		case 2: return reinterpret_cast<int (*)(const char*, int, float)>(fn)(file, 0, 0.0F);
+		case 3: reinterpret_cast<void (*)()>(fn)(); return 0;
+		default: {
+			alignas(16) static std::uint8_t st[0x400];
+			std::memset(st, 0, sizeof st);
+			reinterpret_cast<void (*)(void*)>(fn)(st);
+			std::int32_t v[12];
+			std::memcpy(v, st, sizeof v);
+			st[0x30 + 0x1ff] = 0, st[0x230 + 0x7f] = 0;
+			if (a_status) {
+				*a_status = std::format("state {} | {} {} {} {} | {} {} {} {} | {} {} f {:.3f} | file '{}' | '{}'", v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10],
+					*reinterpret_cast<float*>(st + 0x2c), reinterpret_cast<const char*>(st + 0x30), reinterpret_cast<const char*>(st + 0x230));
+			}
+			return v[0];
+		}
+		}
+	}
+
 	// tests: "step <seconds>" the frozen time step, "ramp <factor>" its growth a frame after a freeze
 	void Command(const std::string& a)
 	{
 		const auto sp = a.find(' ');
 		const std::string c = a.substr(0, sp);
 		const float v = sp == std::string::npos ? 0.0F : static_cast<float>(std::atof(a.c_str() + sp + 1));
+		if (c == "wr") {  // hk wr rec <file> | stop | open <file> | play | off | pause 0|1 | speed x | seek s | loop 0|1 | fold 0|1 | model 0|1 | stat | list
+			std::istringstream in(sp == std::string::npos ? std::string() : a.substr(sp + 1));
+			std::string w, rest;
+			in >> w;
+			std::getline(in >> std::ws, rest);
+			const float x = static_cast<float>(std::atof(rest.c_str()));
+			if (w == "rec") log::Info("world replay: record -> {}", WorldReplayRecord(rest));
+			else if (w == "stop") WorldReplayStopRecording();
+			else if (w == "open") WorldReplayOpen(rest);
+			else if (w == "dumpm") {  // lab: hk wr dumpm <prefix> <tag>: raw model / skeleton / actor bytes of those models, to wrdump\<tag>_<model>_<solved>.bin
+				std::istringstream di(rest);
+				std::string pre, tag;
+				di >> pre >> tag;
+				std::vector<std::pair<GuestAddress, GuestAddress>> list;
+				std::unordered_map<GuestAddress, GuestAddress> actorOf;
+				{
+					std::scoped_lock l(g_wrModelMutex);
+					for (const auto& [skel, m] : g_wrModelOf) list.push_back({ m, skel });
+					for (const auto& [m, a] : g_wrActorAt) actorOf[m] = a;
+				}
+				const auto dir = PoseBankPath().parent_path() / L"wrdump";
+				std::filesystem::create_directories(dir);
+				int n = 0;
+				for (const auto& [m, skel] : list) {
+					if (!ModelName(m).starts_with(pre)) continue;
+					std::vector<std::uint8_t> buf(0x1000 + 0x200 + 0x1000, 0);
+					SafeCopy(buf.data(), g_base + m - 0x400, 0x1000);
+					SafeCopy(buf.data() + 0x1000, g_base + skel, 0x200);
+					if (const auto it = actorOf.find(m); it != actorOf.end()) SafeCopy(buf.data() + 0x1200, g_base + it->second, 0x1000);
+					const auto f = dir / std::format(L"{}_{:x}_{}.bin", std::wstring(tag.begin(), tag.end()), m, WrSolvedLately(skel, GetTickCount64()) ? 1 : 0);
+					if (FILE* fp = _wfopen(f.c_str(), L"wb")) { fwrite(buf.data(), 1, buf.size(), fp); fclose(fp); ++n; }
+				}
+				log::Info("world replay: dumped {} models named {}* as '{}'", n, pre, tag);
+			}
+			else if (w == "models") {  // test: hk wr models <name prefix>: the scanned models with that name, their skeleton and whether the game solves it
+				std::vector<std::pair<GuestAddress, GuestAddress>> list;
+				{
+					std::scoped_lock l(g_wrModelMutex);
+					for (const auto& [skel, m] : g_wrModelOf) list.push_back({ m, skel });
+				}
+				int n = 0;
+				for (const auto& [m, skel] : list) {
+					const auto name = ModelName(m);
+					if (!name.starts_with(rest) || ++n > 40) continue;
+					const auto world = Rd<GuestAddress>(skel + 32);
+					const auto root = world ? Rd<std::array<float, 3>>(world + 48) : std::array<float, 3>{};
+					const auto off = Rd<std::array<float, 3>>(m + 720);
+					const auto mt = Rd<std::array<float, 3>>(m + 0x68);
+					const auto local = Rd<GuestAddress>(skel + 24);
+					const auto lt = local ? Rd<std::array<float, 3>>(local + 32 + 48) : std::array<float, 3>{};
+					if (rest.starts_with("Obj_")) {  // (the model's floats +0x30..+0xB0, to read its layout)
+						const auto f = Rd<std::array<float, 32>>(m + 0x30);
+						std::string t;
+						for (int k = 0; k < 32; ++k) t += std::format(" {:x}:{:.3f}", 0x30 + k * 4, f[k]);
+						log::Info("world replay: model 0x{:x} floats{}", m, t);
+					}
+					log::Info("world replay: model 0x{:x} '{}' skeleton 0x{:x} joints {} flags 0x{:x} root {:.3f} {:.3f} {:.3f} (+origin {:.1f} {:.1f} {:.1f}) model {:.3f} {:.3f} {:.3f} local0 {:.3f} {:.3f} {:.3f} solved lately {}", m, name, skel,
+						Rd<std::uint16_t>(skel + 0x48), Rd<std::uint16_t>(m + 764), root[0], root[1], root[2], off[0], off[1], off[2], mt[0], mt[1], mt[2], lt[0], lt[1], lt[2], WrSolvedLately(skel, GetTickCount64()));
+				}
+				log::Info("world replay: {} models named {}*", n, rest);
+			}
+			else if (w == "play") WorldReplayPlay(true);
+			else if (w == "off") WorldReplayPlay(false);
+			else if (w == "pause") WorldReplayPause(x != 0);
+			else if (w == "speed") WorldReplaySpeed(x);
+			else if (w == "seek") WorldReplaySeek(x);
+			else if (w == "loop") WorldReplayLoop(x != 0);
+			else if (w == "fold") g_wrFoldUnbound = x != 0;
+			else if (w == "glowlog") g_wrGlowLog = static_cast<int>(x);
+			else if (w == "glowat") { float px = 0, y = 0, z = 0; in >> px >> y >> z; g_wrGlowPt = { px, y, z }; }
+			else if (w == "binditems") g_wrBindItems = x != 0;
+			else if (w == "itemmodel") g_wrItemModel = x != 0;
+			else if (w == "sphere") g_wrSphere = x != 0;
+			else if (w == "moveactors") g_wrMoveActors = x != 0;
+			else if (w == "forcevis") g_wrForceVis = static_cast<int>(x);
+			else if (w == "watch") { std::istringstream wi(rest); int n = 300; wi >> g_wrWatch >> n; g_wrWatchLeft = n; }
+			else if (w == "drivejoints") g_wrDriveJoints = x != 0;
+			else if (w == "loops") g_wrLoops = x != 0, log::Info("world replay: off-camera loops {} ({} drawn so far)", x != 0, g_wrLoopWrites.load());
+			else if (w == "drive") g_wrDriveItems = x != 0, log::Info("world replay: items driven every frame {} ({} writes so far)", x != 0, g_wrItemDrives.load());
+			else if (w == "effects") g_wrEffects = x != 0;
+			else if (w == "effstat") { std::scoped_lock l(g_wrEmitMutex); log::Info("world replay: effects {} loaded, next {}, last t {:.2f}, fired {}, update calls {}, emit hook {}", g_wrEmits.size(), g_wrEmitNext, g_wrEmitLastT, g_wrEmitFired.load(), g_wrEmitCalls.load(), static_cast<void*>(g_xEmit)); }
+			else if (w == "efflog") { int n = 40; std::istringstream(rest) >> n; g_effLog = n; }
+			else if (w == "solvechain") { int n = 20; std::istringstream(rest) >> n; g_solveChain = n; }
+			else if (w == "probe") { std::istringstream pi(rest); std::string f, flt; int n = 20; pi >> f >> n >> flt; WrProbeStart(f, n, flt); }
+			else if (w == "probestat") for (auto& P : g_wrProbe) if (!P.name.empty()) log::Info("probe {}: {} calls", P.name, P.calls.load());
+			else if (w == "bindstat") { std::size_t n = 0; { std::scoped_lock l(g_wrModelMutex); n = g_wrBindModel.size(); } log::Info("world replay: bind calc calls {}, on known held items {}, binds known {}", g_bindCalls.load(), g_bindHits.load(), n); }
+			else if (w == "model") g_wrWriteModel = x != 0;
+			else if (w == "probe") {  // hk wr probe <track>: its root, model matrix place and floating origin over time
+				AcquireSRWLockShared(&g_wrLock);
+				const auto i = static_cast<std::size_t>(x);
+				if (i < g_wrTracks.size()) {
+					const auto& tr = g_wrTracks[i];
+					for (float t = 0; t <= tr.lastSeen; t += 0.5F) {
+						auto ti = std::upper_bound(tr.t.begin(), tr.t.end(), t);
+						const std::size_t k = ti == tr.t.begin() ? 0 : static_cast<std::size_t>(ti - tr.t.begin()) - 1;
+						const float* s = k < tr.t.size() ? WrData(tr, k) : nullptr;
+						if (!s) continue;
+						const float* m = s + tr.count * 16ULL;
+						log::Info("world replay: probe '{}' t {:.1f}: root {:.2f} {:.2f} {:.2f} | model {:.2f} {:.2f} {:.2f} | origin {:.2f} {:.2f} {:.2f}", tr.name, t, s[12], s[13], s[14],
+							m[10], m[11], m[12], m[13], m[14], m[15]);
+					}
+				}
+				ReleaseSRWLockShared(&g_wrLock);
+				for (const auto& [skel, b] : g_wrBind)
+					if (b.track == static_cast<int>(x) && b.model) {
+						const auto world = Rd<GuestAddress>(skel + 32);
+						const auto r = Rd<std::array<float, 3>>(world + 48);
+						const auto mm = Rd<std::array<float, 13>>(b.model + 0x40);
+						const auto o = Rd<std::array<float, 3>>(b.model + 0x2D0);
+						log::Info("world replay: probe live now: root {:.2f} {:.2f} {:.2f} | model {:.2f} {:.2f} {:.2f} | origin {:.2f} {:.2f} {:.2f}", r[0], r[1], r[2], mm[10], mm[11], mm[12], o[0], o[1], o[2]);
+					}
+			}
+			else if (w == "list") {
+				AcquireSRWLockShared(&g_wrLock);
+				for (std::size_t i = 0; i < g_wrTracks.size(); ++i) {
+					const auto& tr = g_wrTracks[i];
+					const auto bound = std::ranges::find_if(g_wrBind, [&](const auto& kv) { return kv.second.track == static_cast<int>(i); });
+					log::Info("world replay: track {} '{}' joints {} skeleton {:#x} samples {} from {:.2f} to {:.2f} s, drawn by {:#x}", i, tr.name, tr.count, tr.skel, tr.t.size(),
+						tr.t.empty() ? 0.0F : tr.t.front(), tr.lastSeen, bound == g_wrBind.end() ? 0 : bound->first);
+				}
+				ReleaseSRWLockShared(&g_wrLock);
+			}
+			const auto st = WorldReplayStatus();
+			log::Info("world replay: {}: state {}, {:.2f} of {:.2f} s, {} tracks, {} drawn, {} folded, {:.1f} MB; solves {}, writes {} ({} on a path), folds {}", w, st.state, st.time, st.duration, st.tracks,
+				st.bound, st.folded, static_cast<double>(st.bytes) / 1048576.0, g_wrSolves.load(), g_wrWrites.load(), g_wrPathWrites.load(), g_wrFolds.load());
+			return;
+		}
+		if (c == "wholesteps") {  // hk wholesteps <0|1|-1>: the game's real-time step row (0 = whole steps, 1 = wall clock; -1 reads)
+			const int was = WholeSteps(static_cast<int>(v));
+			log::Info("Longshot: real-time step row was {}, now {}", was, WholeSteps(-1));
+			return;
+		}
+		if (c == "opt") {  // hk opt <id> [value]: the game's own option, read (and set) through rx_option_set and its getter
+			int id = 0, val = 0;
+			const int n = sp == std::string::npos ? 0 : std::sscanf(a.c_str() + sp + 1, "%d %d", &id, &val);
+			auto* set = ModuleSymbol(GetModuleHandleW(nullptr), "rx_option_set", false);
+			if (!set || n < 1) { log::Info("Longshot: option functions not found"); return; }
+			auto* get = reinterpret_cast<int (*)(int, int)>(set - 0x50);  // (the getter sits right before it in v3.2.0; checked by its first bytes)
+			const bool getOk = set[-0x50] == 0x56 && set[-0x4f] == 0x57 && set[-0x4e] == 0x48;
+			const int  was = getOk ? get(id, -12345) : -1;
+			if (n >= 2) reinterpret_cast<void (*)(int, int)>(set)(id, val);
+			log::Info("Longshot: option {} was {}{}", id, was, n >= 2 ? std::format(", set to {}, reads {}", val, getOk ? get(id, -12345) : -1) : std::string());
+			return;
+		}
+		if (c == "inrec" || c == "inplay" || c == "instat") {  // hk inrec <file>|stop, hk inplay <file>|stop, hk instat (Longshot's input recording)
+			const std::string arg = sp == std::string::npos ? std::string() : a.substr(sp + 1);
+			std::string       st;
+			if (c == "instat") {
+				const int r = InputMovie(4, {}, &st);
+				log::Info("Longshot input movie: {} ({})", st, r);
+			} else {
+				const bool stop = arg == "stop";
+				const int  r = InputMovie((c == "inrec" ? 0 : 2) + (stop ? 1 : 0), stop ? std::string() : arg, nullptr);
+				InputMovie(4, {}, &st);
+				log::Info("Longshot input movie: {} {} -> {}; now {}", c, arg, r, st);
+			}
+			return;
+		}
+		if (c == "spotstat") {
+			log::Info("spotstat: player updates {}, as Link {}, reached the lights {}, spots acquired {}; requested {}, owned pool {:x}", g_spotDiag[0].exchange(0),
+				g_spotDiag[1].exchange(0), g_spotDiag[2].exchange(0), g_spotDiag[3].exchange(0), g_requestedSpotCount, g_ownedPool);
+			return;
+		}
+		if (c == "life") {  // hk life: Link's life value (movement object +7184 -> +8), test
+			const auto actor = g_lifeActor.load();
+			const auto components = actor ? Rd<GuestAddress>(actor + 624) : 0;
+			const auto movement = components ? Rd<GuestAddress>(components + 800) : 0;
+			const auto p = movement > 0x1d50 ? Rd<GuestAddress>(movement - 0x1d50 + 7184) : 0;
+			log::Info("hookshot: Link actor 0x{:x} life {}", actor, p ? Rd<std::uint32_t>(p + 8) : 0xffffffffu);
+			return;
+		}
+		if (c == "god") {  // hk god 0|1: godmode off / on while the camera is up (test; the camera turns it on again when opened)
+			SetGodMode(v > 0.5);
+			log::Info("hookshot: godmode {}", v > 0.5 ? "on" : "off");
+			return;
+		}
+		if (c == "setting") {  // hk setting <name> [value]: Longshot 4.0's game_setting_get / game_setting_set (test)
+			const std::string arg = sp == std::string::npos ? std::string() : a.substr(sp + 1);
+			const auto sp2 = arg.find(' ');
+			const std::string name = arg.substr(0, sp2);
+			using SettingGet = int (*)(const char*);
+			using SettingSet = void (*)(const char*, int);
+			auto* get = reinterpret_cast<SettingGet>(ModuleSymbol(GetModuleHandleW(nullptr), "game_setting_get", false));
+			auto* set = reinterpret_cast<SettingSet>(ModuleSymbol(GetModuleHandleW(nullptr), "game_setting_set", false));
+			if (!get || !set || name.empty()) { log::Info("Longshot 4: game_setting_* not found or no name"); return; }
+			const int was = get(name.c_str());
+			if (sp2 != std::string::npos) set(name.c_str(), std::atoi(arg.c_str() + sp2 + 1));
+			log::Info("Longshot 4: setting '{}' was {}, reads {}", name, was, get(name.c_str()));
+			return;
+		}
 		if (c == "clock") {
 			double seconds = 0;
 			if (ClockSeconds(seconds)) log::Info("Longshot: clock {:.0f} seconds, freeze {}", seconds, g_frozen.load());
@@ -8038,6 +11104,7 @@ namespace pm::hookshot
 		g_floorOn.store(a_on, std::memory_order_relaxed);
 	}
 
+	bool CameraPathActive() { return g_camPathActive.load(std::memory_order_relaxed); }
 	void SetCameraPathActive(bool a_on)
 	{
 		g_camPathActive.store(a_on, std::memory_order_relaxed);
@@ -8121,12 +11188,16 @@ namespace pm::hookshot
 	void SetHideWorld(int) {}
 	int HideWorld() { return 0; }
 	bool WorldCharacters(std::vector<WorldCharacter>& out) { out.clear(); return false; }
+	int  WorldReplayNearestTrack(const std::array<float, 3>&, float, float, float, std::string&) { return -1; }
+	bool WorldReplayTrackIndexPlace(int, std::array<float, 3>&) { return false; }
+	bool WorldActorPlace(std::uint64_t, std::array<float, 3>&) { return false; }
 	void WatchWorld() {}
 	int AssetForModel(std::string_view) { return -1; }
 	void Command(const std::string&) {}
 	void SetLensSampling(bool) {}
 	void SetPhotoCapture(bool) {}
 	void SetFrameGen(bool) {}
+	bool FrameGenRunning() { return false; }
 	void SetGodMode(bool) {}
 	void SetGameWeather(const std::string&) {}
 	std::string GameWeather() { return {}; }
@@ -8137,6 +11208,7 @@ namespace pm::hookshot
 	void SetJitter(double, double) {}
 	void SetFloorLimit(bool, double) {}
 	void SetCameraPathActive(bool) {}
+	bool CameraPathActive() { return false; }
 	void SetFlyPaused(bool) {}
 	void MouseLook(float, float) {}
 	void SetFlyScale(double, double) {}

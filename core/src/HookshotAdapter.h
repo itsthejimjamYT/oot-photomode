@@ -19,6 +19,53 @@ namespace pm::hookshot
 	// The adapter for this process, or nullptr if it isn't Hookshot.
 	const PmAdapterV1* Detect();
 	void Command(const std::string& a_args);  // test knobs
+	// Longshot's own input recording: a_what 0 record start (a_file), 1 record stop, 2 play start (a_file), 3 play stop,
+	// 4 status (returns 0 idle, 1 recording, 2 playing; a_status gets a text). Under -99 = not available in this game.
+	int InputMovie(int a_what, const std::string& a_file, std::string* a_status);
+	// World replay (Motion > Replay): every skeleton the game solves, recorded to a file and drawn again by the live ones
+	struct WorldReplayInfo
+	{
+		int                   state = 0;  // 0 off, 1 recording, 2 playing
+		double                time = 0, duration = 0;
+		bool                  paused = false, loop = true, loaded = false;
+		float                 speed = 1;
+		int                   tracks = 0, bound = 0, folded = 0;
+		std::uint64_t         bytes = 0;
+		std::filesystem::path file;
+	};
+	bool            IsLongshot();
+	bool            WorldReplayRecord(const std::filesystem::path& a_file);
+	void            WorldReplayStopRecording();
+	std::string     WorldReplayCurrentMap();   // the game's map now ("" while unknown)
+	bool            WorldReplayMapChanged();   // recording: the map changed since the take began (Photomode stops the take)
+	std::string     WorldReplayTakeMap();      // the open take's map ("" for older takes)
+	double          WorldReplayTakeClock();    // the open take's time of day when it began, seconds since midnight (< 0: not known)
+	bool            WorldReplayOpen(const std::filesystem::path& a_file);
+	void            WorldReplayClose();  // stop and let go of the open take (its file can then be deleted)
+	void            WorldReplayPlay(bool a_on);  // from the start / stop (the live world is drawn again)
+	void            WorldReplayPause(bool a_paused);
+	void            WorldReplaySpeed(float a_speed);
+	void            WorldReplayLoop(bool a_loop);
+	void            WorldReplaySeek(double a_seconds);
+	WorldReplayInfo WorldReplayStatus();
+	// recorded characters / items with no live skeleton to draw them (a killed enemy, an arrow): how many copies to spawn
+	struct WorldReplayStandIn { std::string pack, model; int count = 0; std::array<float, 3> position{}; int present = 0; };  // position: photomode axes; present: recorded copies there now
+	std::vector<WorldReplayStandIn> WorldReplayStandIns(double a_ahead);  // per recorded model: copies wanted now minus live ones (<= 0: none)
+	// bombs that went off during the take (their track ends before the take does): where and how long ago, for a drawn explosion
+	// kind 0 a bomb going off, 1 an enemy's death (age: seconds since), 2 a lit bomb (position: its fuse tip, middle: its body, age: seconds
+	// until it goes off, -1 never in the take). Positions in photomode axes.
+	struct WorldReplayBurst { std::array<float, 3> position{}; float age = 0; int kind = 0; std::array<float, 3> middle{}; };
+	std::vector<WorldReplayBurst> WorldReplayBursts(float a_window);
+	bool WorldReplayTrackPlace(const std::string& a_prefix, std::array<float, 3>& a_out);
+	// Focus Target (the user 2026-12-07): the recorded thing nearest a picked spot at the replay's time (game axes; -1 none within
+	// a_maxH game units sideways and a_below .. a_above of its root), and a track's place by its number (held at its ends)
+	int  WorldReplayNearestTrack(const std::array<float, 3>& a_game, float a_maxH, float a_below, float a_above, std::string& a_name);
+	bool WorldReplayTrackIndexPlace(int a_track, std::array<float, 3>& a_out);
+	bool WorldActorPlace(std::uint64_t a_actor, std::array<float, 3>& a_out);  // a live character's place now (photomode axes)  // test: where a recorded character of that model is now (game axes)
+	void WorldReplayRescan();  // scan today's skeletons now (a stand-in was just added or removed)
+	bool WorldReplayScanned();  // today's skeletons have been scanned since the replay started
+	void            WorldReplayPresent();  // once a present
+	int WholeSteps(int a_value);  // Longshot's real-time step row: 0 = whole steps, 1 = wall clock, < 0 reads (test only, see the .cpp); returns the value before (-100 = not available)
 	[[nodiscard]] bool Active();             // in Hookshot with the gameplay camera found
 	void SetTile(int a_n, int a_ix, int a_iy);      // tile (ix, iy) of an n x n grid through the game's lens (n <= 1: off)
 	void SetJitter(double a_x, double a_y);        // a sub-pixel offset in clip units (Clean Shot)
@@ -32,6 +79,7 @@ namespace pm::hookshot
 	bool WeatherAvailable();                         // the game's weather update was found (or not looked for yet)
 	void SetGodMode(bool a_on);            // no damage to Link while on (photo mode camera up)
 	void SetFrameGen(bool a_allow);        // Hookshot's own frame generation: off while the camera is up (the blur's depth lags behind made frames)
+	bool FrameGenRunning();                // the game handed a frame to its frame generation in the last 150 ms
 	void SetFarBlur(bool a_keep);           // the game's own distance blur (Hyrule Field): false = off while the camera is up
 	[[nodiscard]] bool ClockSeconds(double& a_seconds);  // the game world's time of day, seconds since midnight
 	[[nodiscard]] bool CanSetDayHour();
@@ -63,6 +111,7 @@ namespace pm::hookshot
 		std::span<const ScenePose> expressions{};
 		SceneCategory category = SceneCategory::Npc;
 		bool editOnly = false;  // a monster the game placed can be clicked and edited, but it is not offered to add (its AI)
+		bool replayOnly = false;  // only spawned by the world replay as a stand-in (arrows, bombs ...): not in the Studio lists
 	};
 	const std::vector<SceneAsset>& SceneAssets();
 	// people (main characters, NPCs, shopkeepers): the shared human poses, faces and hands are offered only to them
@@ -191,6 +240,7 @@ namespace pm::hookshot
 		std::array<float, 10> fingerCurl{};  // 0..4 Left Thumb..Pinky, 5..9 Right Thumb..Pinky (-0.25 open .. 1.0 fist, bends all 3 segments)
 		int liveFace = 0;      // 0 = none, else 1 + a common face (SceneCommonFaceLabel): played by the character's own animation and held still
 		bool eyeManual = false; // the eye sliders alone close the eyes: where the chosen face closes an eye, its lids go back to the default first
+		bool replayStandIn = false; // world replay: spawned to draw a recorded character that is not in the world now (not in the Studio list)
 		bool livePlayer = false; // the game's own Link (nothing is spawned; position and facing stay the game's)
 		std::uint64_t liveActor = 0; // a character the game placed, clicked in the Studio: its actor (edited like livePlayer)
 		bool holdHeight = false; // its height was set by hand: kept there against the game's gravity (a new one falls onto the real ground)
@@ -317,5 +367,6 @@ namespace pm::hookshot
 	void SetFlyScale(double a_move, double a_look);  // x the flight speed (4 m/s) and the mouse look (1 = default)
 	void SetFloorLimit(bool a_on, double a_floorZ);  // floor clamp enforced inside the flight loop (zero Shift bounce/breakthrough)
 	void SetCameraPathActive(bool a_on);  // pauses manual flight/mouse look while a scripted camera path plays
+	bool CameraPathActive();
 	void SetFlyPaused(bool a_on);         // pauses manual flight/mouse look while a modal window (Keys & Hotkeys) is open
 }

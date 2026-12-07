@@ -50,6 +50,7 @@ namespace pm
 
 	std::filesystem::path Config::OutputDir() const
 	{
+		if (!s.outputDirTest.empty()) return std::filesystem::path(std::u8string(s.outputDirTest.begin(), s.outputDirTest.end()));
 		if (s.outputDir.empty()) return _dllDir / L"captures";
 		return std::filesystem::path(std::u8string(s.outputDir.begin(), s.outputDir.end()));
 	}

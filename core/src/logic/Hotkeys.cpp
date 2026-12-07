@@ -30,6 +30,7 @@ namespace pm
 			{ Action::CleanView, "clean_view", "Clean View", "P", false, true },
 			{ Action::PreviewBlur, "preview_blur", "Blur While Editing", "B", false, true },
 			{ Action::SnapLight, "snap_light", "Snap Light To Camera", "K", false, true },
+			{ Action::RecordGameplay, "record_gameplay", "Record Gameplay (Replay)", "F11", false, false },
 		} };
 
 		bool IEquals(std::string_view a, std::string_view b)

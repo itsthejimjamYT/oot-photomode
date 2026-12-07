@@ -17,6 +17,7 @@ namespace pm
 		double      timeScaleStep = 2.0;       // Time -/+ multiply/divide by this
 		double      stepSeconds = 1.0 / 60.0;  // game time advanced by Step Frame
 		std::string outputDir;                 // empty = <dll folder>\captures
+		std::string outputDirTest;             // test command photodir: this game session only, never saved
 		Hotkeys     hotkeys;
 	};
 

@@ -35,6 +35,7 @@ namespace pm
 		CleanView,
 		PreviewBlur,
 		SnapLight,
+		RecordGameplay,
 		Count
 	};
 	inline constexpr int kActionCount = static_cast<int>(Action::Count);

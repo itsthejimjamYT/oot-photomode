@@ -62,6 +62,10 @@ namespace pm
 		void Reset(std::uint32_t a_width, std::uint32_t a_height);
 		bool Add(const std::uint8_t* a_data, std::uint32_t a_rowPitch, PixelFormat a_format, float a_weight = 1.0F);  // false on bad format
 		bool BlendEqual(const Accumulator& a_other);  // equal contributions from two completed exposures of the same size
+		// Double exposure blends (this = the second exposure, a_first = the first; same size). a_mode: 0 Even (linear light,
+		// a_second = the second's share), 1 Screen, 2 Lighten, 3 Darken (in display sRGB like a photo editor, the second scaled
+		// by a_second * 2 so 0.5 is the plain blend). Screen with a white backdrop in one shot = the classic silhouette look.
+		bool Blend(const Accumulator& a_first, int a_mode, float a_second);
 		bool SaveExposure(std::ostream& output) const;
 		bool LoadExposure(std::istream& input);
 		[[nodiscard]] std::vector<std::uint8_t> ResolveRgba8() const;

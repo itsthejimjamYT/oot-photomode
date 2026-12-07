@@ -11,9 +11,11 @@ A photo mode for **Longshot**, the Ocarina of Time PC recompilation.
 - Studio: add characters, poses, expressions, items, backdrops and effects
 - Lights, weather, time of day
 - A photo editor with recipes, masks and LUTs
-- Save states, and camera moves for video
+- Save states
+- Replay: record gameplay, then film it again on a timeline with several cameras, cuts, zoom and focus keys
+- Video export with the game's sound, in the aspect ratio you pick
 
-Made for and tested with Longshot v3.2.0.
+Made for and tested with Longshot v4.0.0 (v3.2.0 also works).
 
 ## Photos taken with it
 
@@ -51,7 +53,7 @@ exe, and `Uninstall.cmd` removes them again.
 ## Longshot versions
 
 Photomode is made for Longshot's **stable releases**, and each photomode release is tested with one of
-them (this one: v3.2.0). Nightly builds are not supported.
+them (this one: v4.0.0, also checked on v3.2.0). Nightly builds are not supported.
 
 A Longshot update can move things photomode relies on, and a photomode update may come a little later
 than Longshot's. On a version it was not made for:

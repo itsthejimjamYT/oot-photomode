@@ -412,6 +412,7 @@ namespace pm::ucam
 		wchar_t exe[MAX_PATH]{};
 		GetModuleFileNameW(nullptr, exe, MAX_PATH);
 		g_exe = std::filesystem::path(exe).stem().wstring();
+		if (_wcsicmp(g_exe.c_str(), L"longshot-game") == 0) g_exe = L"longshot";  // (Longshot 4.0's exe name)
 		Profile();
 			});
 		}

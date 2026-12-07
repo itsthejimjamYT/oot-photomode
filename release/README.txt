@@ -4,11 +4,12 @@ Legend Of Zelda OOT Remake Photomode
 A photo mode for Longshot, the Ocarina of Time PC recompilation: a free camera, a true
 freeze, real lens blur, camera settings (focal length, aperture, shutter, ISO), lights,
 characters, poses and expressions, items, weather, time of day, a photo editor, save
-states and camera moves for video.
+states, a replay system with a timeline (record gameplay, then film it again from any
+angle) and video recording with the game's sound.
 
-Made for and tested with Longshot v3.2.0. Other versions may work; features that do not
-recognise the game's version switch themselves off. Hookshot is found too, but it is no
-longer tested.
+Made for and tested with Longshot v4.0.0. Longshot v3.2.0 also works. Other versions may
+work; features that do not recognise the game's version switch themselves off. Hookshot
+is found too, but it is no longer tested.
 
 Photomode does not change your saves or game files. The only things
 it adds to a game folder are two small files (winmm.dll and pm_loader.txt) next to the
@@ -25,7 +26,9 @@ First-Time Setup (one time only):
 1. Start Longshot normally.
 2. Double-click "Legend Of Zelda OOT Remake Photomode.exe".
    It will automatically find Longshot, copy two small loader files (winmm.dll and
-   pm_loader.txt) into Longshot's bin folder, and tell you to restart the game.
+   pm_loader.txt) into Longshot's game folder, and tell you to restart the game.
+   (Longshot 4 keeps its game in %LOCALAPPDATA%\Longshot\data\versions\...; the loader
+   goes next to longshot-game.exe there.)
    (This one-time restart is required because Longshot uses Vulkan, which must load
    photomode when the game starts.)
 3. Close Longshot completely.
@@ -42,7 +45,9 @@ Every Time You Play After That:
    wait and hook automatically.)
 
 Note: If you ever move this Photomode folder somewhere else on your PC, just run the
-exe once and restart Longshot once so it updates the folder path.
+exe once and restart Longshot once so it updates the folder path. The same after a
+Longshot update: the new version has its own folder, so the exe sets the loader up
+there and asks for one restart.
 
 
 Using it
@@ -55,7 +60,8 @@ Z / C        roll the camera, V levels it
 F            focus on what the mouse points at
 F8           take a photo
 X            freeze time
-P            hide everything but the frame
+P            hide photomode (also the HIDE PHOTOMODE button); P or Tab brings it back
+F11          record gameplay for the Replay tab (press again to stop and name it)
 B            blur preview on / off
 K            snap the selected light to the camera
 Ctrl+Z       undo in the Studio (Ctrl+Y redo)
@@ -78,8 +84,14 @@ Good to know
   animations.
 - Bigger photos (Photo Size 2x and up) are taken as tiles and stitched; they take
   longer and need more memory.
-- Video: the Motion page glides the camera between points with the menu hidden. Record
-  it with your own screen recorder (OBS, for example).
+- Replay tab: press F11 while playing to record gameplay, then pick the take on the
+  timeline and film it again: camera keys, several cameras with cuts, zoom and focus
+  keys (focus can follow the + mark, Link, or a target such as a monster). EXPORT VIDEO
+  writes an .mp4 with the game's sound into your photo folder, in the shape of the
+  aspect ratio you picked (no black bars). Timelines can be saved in the ... menu.
+- A replay redraws the characters the game showed while you recorded. Characters the
+  game was not showing (off screen) are moved along their recorded path with a walk or
+  idle loop of their own, so they may not match the game exactly.
 - While the camera is up Link takes no damage.
 
 

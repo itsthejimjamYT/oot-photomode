@@ -16,6 +16,11 @@
 struct ImDrawData;
 struct IDirect3DDevice9;  // (d3d9.h is only included by the D3D9 renderer)
 
+namespace pm::rec
+{
+	class Recorder;
+}
+
 namespace pm
 {
 	using CaptureFn = std::function<void(const std::uint8_t* a_data, std::uint32_t a_rowPitch, std::uint32_t a_w, std::uint32_t a_h,
@@ -170,6 +175,11 @@ namespace pm
 		enum : int { kHoldNone = 0, kHoldSave = 1, kHoldRestore = 2 };
 		virtual void SetHold(int a_mode) { (void)a_mode; }
 		[[nodiscard]] virtual bool CanHold() const { return false; }
+		// Video recording (VideoRecorder.h): while set, the renderer copies the finished frame (overlay included) to the recorder
+		// whenever it says one is due, without waiting for the GPU. Null = not recording. Set again every frame.
+		virtual void SetRecorder(rec::Recorder* /*a_rec*/) {}
+		// the part of the picture a video keeps (the framing aspect, no bars); 0 size = the whole picture
+		virtual void SetRecordCrop(int /*x*/, int /*y*/, int /*w*/, int /*h*/) {}
 		[[nodiscard]] virtual float LastGpuMs() const { return -1.0F; }  // smoothed GPU time of photomode's pass (ms), < 0 if unavailable
 	};
 

@@ -11,7 +11,8 @@
 
 namespace zelda
 {
-	inline const wchar_t* const kExes[] = { L"hookshot.exe", L"longshot.exe" };
+	// Longshot 4.0 (2026-12-06) renamed its game exe to longshot-game.exe (builds\default under the launcher's version folder)
+	inline const wchar_t* const kExes[] = { L"hookshot.exe", L"longshot.exe", L"longshot-game.exe" };
 	inline const wchar_t* const kProxy = L"winmm.dll";  // both games' exes import WINMM
 
 	struct Game
@@ -28,7 +29,7 @@ namespace zelda
 		return std::string(u.begin(), u.end());
 	}
 
-	inline std::wstring Title(const fs::path& exe) { return Lower(exe.filename().wstring()) == L"longshot.exe" ? L"Longshot" : L"Hookshot"; }
+	inline std::wstring Title(const fs::path& exe) { return Lower(exe.filename().wstring()).starts_with(L"longshot") ? L"Longshot" : L"Hookshot"; }
 
 	// Running games. Longshot's small starter in its root folder has the same exe name as the game: only an exe with the
 	// renderer DLL beside it counts.
@@ -40,7 +41,7 @@ namespace zelda
 		PROCESSENTRY32W pe{ sizeof(pe) };
 		for (BOOL ok = Process32FirstW(snap, &pe); ok; ok = Process32NextW(snap, &pe)) {
 			const auto name = Lower(pe.szExeFile);
-			if (name != kExes[0] && name != kExes[1]) continue;
+			if (std::ranges::find(kExes, name) == std::end(kExes)) continue;
 			HANDLE h = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
 			if (!h) continue;
 			Game    g{ pe.th32ProcessID };

@@ -16,6 +16,7 @@
 #include "Renderer.h"
 #include "TimeHook.h"
 #include "UniversalCameraVk.h"
+#include "VideoRecorder.h"
 
 #define VK_USE_PLATFORM_WIN32_KHR
 #include <vulkan/vulkan.h>
@@ -31,6 +32,7 @@
 #include <psapi.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -881,12 +883,15 @@ namespace pm
 					PumpRetiredVk(_dev);
 					if (g_cur.swapchain != _swap || g_cur.image >= _frames.size()) return !cap.color;
 					const bool canCap = cap.color && _transferSrc && FormatOf(_format) != PixelFormat::Unsupported;
+					// video recording: is a frame of the video due at this present? (asked once a present)
+					std::int64_t recT = 0;
+					const bool   recDue = _rec && _transferSrc && (FormatOf(_format) == PixelFormat::RGBA8 || FormatOf(_format) == PixelFormat::BGRA8) && _rec->WantFrame(recT);
 					const bool doDraw = draw && draw->CmdListsCount > 0;
 					const bool pipeOk = _apMain.pipe.load() != VK_NULL_HANDLE;  // (built in the background: the game never waits for the driver's compile)
 					const bool wantSource = _filmOk && pipeOk && source && source->rgba && source->w && source->h;
 					const bool doFilm = _filmOk && pipeOk && (film.enabled > 0.5F || wantSource);
 					const bool doRot = _filmOk && pipeOk && film.rotate != 0.0F;
-					if (!canCap && !doDraw && !doFilm && !doRot) return !cap.color;
+					if (!canCap && !doDraw && !doFilm && !doRot && !recDue) return !cap.color;
 					auto& f = _frames[g_cur.image];
 					// The last use of this frame's command buffer must be finished before it is reset. Until 2026-12-04 a timeout
 					// (2 s) was ignored and the buffer reset while the GPU could still be running it: undefined, and a likely
@@ -896,6 +901,7 @@ namespace pm
 						if (logged.fetch_add(1) < 10) log::Info("vulkan: photomode's last frame on this image is not finished after 2 s (result {}): skipped this present", static_cast<int>(w));
 						return !cap.color;
 					}
+					RecPump(static_cast<int>(g_cur.image));  // (before this frame's fence is reset: finished copies go to the recorder)
 					vkResetFences(_dev, 1, &f.fence);
 					vkResetCommandBuffer(f.cmd, 0);
 					VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -1151,6 +1157,7 @@ namespace pm
 						vkCmdEndRenderPass(f.cmd);
 					}
 					if (cap.withOverlay) capture();  // photo including ImGui overlay & gizmos
+					if (recDue) RecCopy(f.cmd, img, recT);  // the frame as shown (film, aspect bars; the menus are hidden while recording)
 					TimerEnd(f.cmd, tq);
 					vkEndCommandBuffer(f.cmd);
 					std::vector<VkPipelineStageFlags> stages(g_cur.waits.size(), VK_PIPELINE_STAGE_ALL_COMMANDS_BIT);
@@ -1198,6 +1205,15 @@ namespace pm
 				}
 
 				void SetGradeLut(const GradeLut& lut) override { _lut = lut; }
+				void SetRecorder(rec::Recorder* r) override
+				{
+					if (r == _rec) return;
+					_rec = r;
+					for (auto& s : _recSlots) {  // copies still on their way belonged to the old recording
+						int one = 1;
+						s.state.compare_exchange_strong(one, 0);
+					}
+				}
 				void SetFramegenFilm(bool on) override { _pfWanted = on && _filmOk && !_pfBroken; }
 
 				// vk::FilmBeforeFramegen, on the game's render thread: the film pass on the active crop of the game frame (src, GENERAL),
@@ -1406,6 +1422,7 @@ namespace pm
 						if (f.upMem) vkFreeMemory(_dev, f.upMem, nullptr);
 					}
 					DestroyFilm();
+					FreeRecSlots();
 					_frames.clear();
 					_lastSubmit = -1;
 					if (_pool) vkDestroyCommandPool(_dev, _pool, nullptr);
@@ -2388,7 +2405,7 @@ VkDescriptorSet setFilm = VK_NULL_HANDLE, setRot = VK_NULL_HANDLE, setAcc = VK_N
 					PM_VK(vkResetCommandBuffer) PM_VK(vkBeginCommandBuffer) PM_VK(vkEndCommandBuffer) PM_VK(vkCmdPipelineBarrier) PM_VK(vkCmdCopyImageToBuffer)
 					PM_VK(vkCmdBeginRenderPass) PM_VK(vkCmdEndRenderPass) PM_VK(vkQueueSubmit) PM_VK(vkDeviceWaitIdle) PM_VK(vkCreateBuffer) PM_VK(vkDestroyBuffer)
 					PM_VK(vkGetBufferMemoryRequirements) PM_VK(vkAllocateMemory) PM_VK(vkFreeMemory) PM_VK(vkBindBufferMemory) PM_VK(vkMapMemory) PM_VK(vkUnmapMemory)
-					PM_VK(vkInvalidateMappedMemoryRanges)
+					PM_VK(vkInvalidateMappedMemoryRanges) PM_VK(vkGetFenceStatus)
 					PM_VK(vkCreateImage) PM_VK(vkDestroyImage) PM_VK(vkGetImageMemoryRequirements) PM_VK(vkBindImageMemory) PM_VK(vkCreateSampler) PM_VK(vkDestroySampler)
 					PM_VK(vkCreateDescriptorSetLayout) PM_VK(vkDestroyDescriptorSetLayout) PM_VK(vkCreateDescriptorPool) PM_VK(vkDestroyDescriptorPool)
 					PM_VK(vkAllocateDescriptorSets) PM_VK(vkUpdateDescriptorSets) PM_VK(vkCreatePipelineLayout) PM_VK(vkDestroyPipelineLayout) PM_VK(vkCreateShaderModule)
@@ -2422,6 +2439,152 @@ VkDescriptorSet setFilm = VK_NULL_HANDLE, setRot = VK_NULL_HANDLE, setAcc = VK_N
 					b.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, level, levels, 0, 1 };
 					vkCmdPipelineBarrier(c, ss, ds, 0, 0, nullptr, 0, nullptr, 1, &b);
 				}
+
+				// ---- video recording: the shown frame into one of a few host buffers, read by the recorder's thread a frame or
+				// two later (never waited for on the present thread) ----
+				struct RecSlot
+				{
+					VkBuffer         buf = VK_NULL_HANDLE;
+					VkDeviceMemory   mem = VK_NULL_HANDLE;
+					std::uint8_t*    map = nullptr;
+					std::atomic<int> state{ 0 };  // 0 free, 1 the GPU is copying into it, 2 the recorder is reading it
+					int              frame = -1;  // whose fence says the copy is done
+					std::int64_t     t = 0;
+					std::uint32_t    w = 0, h = 0;  // the copied area (tightly packed in the buffer)
+				};
+				static constexpr int kRecSlots = 4;
+
+				bool EnsureRecSlots(std::size_t bytes)
+				{
+					if (_recBytes == bytes) return true;
+					if (_recBytes) return false;  // (the size only changes with the swapchain, and Shutdown frees them)
+					VkPhysicalDeviceMemoryProperties mp{};
+					vkGetPhysicalDeviceMemoryProperties(_phys, &mp);
+					for (auto& s : _recSlots) {
+						VkBufferCreateInfo bc{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+						bc.size = bytes;
+						bc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+						bool ok = vkCreateBuffer(_dev, &bc, nullptr, &s.buf) == VK_SUCCESS;
+						VkMemoryRequirements req{};
+						if (ok) vkGetBufferMemoryRequirements(_dev, s.buf, &req);
+						int pick = -1;
+						for (int pass = 0; ok && pass < 2 && pick < 0; ++pass) {  // host-visible, cached if possible (fast CPU reads)
+							for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+								const auto fl = mp.memoryTypes[i].propertyFlags;
+								if (!(req.memoryTypeBits & (1u << i)) || !(fl & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)) continue;
+								if (pass == 0 && !(fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) continue;
+								pick = static_cast<int>(i);
+								_recCoherent = (fl & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) != 0;
+								_recCached = (fl & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
+								break;
+							}
+						}
+						VkMemoryAllocateInfo ai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+						ai.allocationSize = req.size;
+						ai.memoryTypeIndex = static_cast<uint32_t>(std::max(pick, 0));
+						void* m = nullptr;
+						ok = ok && pick >= 0 && vkAllocateMemory(_dev, &ai, nullptr, &s.mem) == VK_SUCCESS && vkBindBufferMemory(_dev, s.buf, s.mem, 0) == VK_SUCCESS &&
+							vkMapMemory(_dev, s.mem, 0, VK_WHOLE_SIZE, 0, &m) == VK_SUCCESS;
+						if (!ok) {
+							log::Info("vulkan: no memory for the video recording's frame buffers ({} MB each)", bytes >> 20);
+							_recBytes = bytes;  // (so FreeRecSlots releases what was made)
+							FreeRecSlots();
+							return false;
+						}
+						s.map = static_cast<std::uint8_t*>(m);
+						s.state = 0;
+					}
+					_recBytes = bytes;
+					log::Info("vulkan: video recording buffers ready ({} x {} MB, {} memory)", kRecSlots, bytes >> 20, _recCached ? "cached" : "uncached");
+					return true;
+				}
+
+				void FreeRecSlots()
+				{
+					if (!_recBytes) return;
+					for (int i = 0; i < 3000; ++i) {  // the recorder's thread lets go of a frame within milliseconds
+						bool reading = false;
+						for (auto& s : _recSlots) reading = reading || s.state.load() == 2;
+						if (!reading) break;
+						Sleep(1);
+					}
+					for (auto& s : _recSlots) {
+						if (s.map) vkUnmapMemory(_dev, s.mem);
+						if (s.buf) vkDestroyBuffer(_dev, s.buf, nullptr);
+						if (s.mem) vkFreeMemory(_dev, s.mem, nullptr);
+						s.buf = VK_NULL_HANDLE, s.mem = VK_NULL_HANDLE, s.map = nullptr, s.state = 0, s.frame = -1;
+					}
+					_recBytes = 0;
+				}
+
+				// Present thread, right after this frame's own fence was waited for: copies the GPU has finished go to the recorder.
+				void RecPump(int cur)
+				{
+					if (!_recBytes) return;
+					for (auto& s : _recSlots) {
+						if (s.state.load() != 1) continue;
+						const bool done = s.frame == cur || s.frame < 0 || static_cast<std::size_t>(s.frame) >= _frames.size() ||
+							vkGetFenceStatus(_dev, _frames[static_cast<std::size_t>(s.frame)].fence) == VK_SUCCESS;
+						if (!done) continue;
+						if (!_rec) {
+							s.state = 0;
+							continue;
+						}
+						if (!_recCoherent) {
+							VkMappedMemoryRange r{ VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+							r.memory = s.mem;
+							r.size = VK_WHOLE_SIZE;
+							vkInvalidateMappedMemoryRanges(_dev, 1, &r);
+						}
+						s.state = 2;
+						_rec->Frame(s.map, s.w * 4, s.w, s.h, FormatOf(_format), s.t, &s.state);
+					}
+				}
+
+				void RecCopy(VkCommandBuffer cmd, VkImage img, std::int64_t t)
+				{
+					if (!EnsureRecSlots(static_cast<std::size_t>(_extent.width) * _extent.height * 4)) return;
+					RecSlot* slot = nullptr;
+					for (auto& s : _recSlots)
+						if (!slot && s.state.load() == 0) slot = &s;
+					if (!slot) return;  // the encoder is behind: this frame is left out (the game is never held up)
+					Barrier(cmd, img, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+						VK_ACCESS_TRANSFER_READ_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+					// only the framing aspect's part of the picture (the user 2026-12-07: "if i make an ultra wide video it should be ultra
+					// wide, same with if i make a vertical video"); the buffers stay whole-picture sized, the copy is tightly packed
+					std::uint32_t cx = 0, cy = 0, cw = _extent.width, ch = _extent.height;
+					if (_recCrop[2] > 0 && _recCrop[3] > 0) {
+						cx = std::min(static_cast<std::uint32_t>(_recCrop[0]), _extent.width - 2);
+						cy = std::min(static_cast<std::uint32_t>(_recCrop[1]), _extent.height - 2);
+						cw = std::min(static_cast<std::uint32_t>(_recCrop[2]), _extent.width - cx) & ~1u;
+						ch = std::min(static_cast<std::uint32_t>(_recCrop[3]), _extent.height - cy) & ~1u;
+					}
+					VkBufferImageCopy rg{};
+					rg.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+					rg.imageOffset = { static_cast<std::int32_t>(cx), static_cast<std::int32_t>(cy), 0 };
+					rg.imageExtent = { cw, ch, 1 };
+					vkCmdCopyImageToBuffer(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, slot->buf, 1, &rg);
+					slot->w = cw, slot->h = ch;
+					Barrier(cmd, img, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_ACCESS_TRANSFER_READ_BIT, 0,
+						VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+					VkBufferMemoryBarrier hb{ VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+					hb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+					hb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+					hb.srcQueueFamilyIndex = hb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+					hb.buffer = slot->buf;
+					hb.size = VK_WHOLE_SIZE;
+					vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, nullptr, 1, &hb, 0, nullptr);
+					slot->frame = static_cast<int>(g_cur.image);
+					slot->t = t;
+					slot->state = 1;
+				}
+
+				rec::Recorder*                 _rec = nullptr;
+				std::array<int, 4>             _recCrop{};
+				void SetRecordCrop(int x, int y, int w, int h) override { _recCrop = { x, y, w, h }; }
+				std::array<RecSlot, kRecSlots> _recSlots;
+				std::size_t                    _recBytes = 0;
+				bool                           _recCoherent = true, _recCached = false;
 
 				bool EnsureReadback(std::size_t bytes)
 				{
@@ -2650,6 +2813,7 @@ VkDescriptorSet setFilm = VK_NULL_HANDLE, setRot = VK_NULL_HANDLE, setAcc = VK_N
 				PFN_vkCreateSemaphore vkCreateSemaphore = nullptr;
 				PFN_vkDestroySemaphore vkDestroySemaphore = nullptr;
 				PFN_vkWaitForFences vkWaitForFences = nullptr;
+			PFN_vkGetFenceStatus vkGetFenceStatus = nullptr;
 				PFN_vkResetFences vkResetFences = nullptr;
 				PFN_vkResetCommandBuffer vkResetCommandBuffer = nullptr;
 				PFN_vkBeginCommandBuffer vkBeginCommandBuffer = nullptr;

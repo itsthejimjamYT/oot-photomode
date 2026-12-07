@@ -998,8 +998,8 @@ vec3 BackdropFeathered(vec3 c, float z, float s, vec2 px, vec2 size)
 		vec2 wuv;
 		BackdropWallMatte(px, size, z, s, wuv);  // (the wall's uv here)
 		float t = BackdropMatteSmooth(px, size, s);
-		vec3  inside = vec3(0.0);
-		float insideW = 0.0;
+		vec3  inside = vec3(0.0), behind = vec3(0.0);
+		float insideW = 0.0, behindW = 0.0;
 		for (int i = 0; i < 8; ++i) {
 			float a = float(i) * 0.7853982, r = mod(float(i), 2.0) >= 1.0 ? rad : rad * 0.5;
 			vec2 off = vec2(cos(a), sin(a)) * r;
@@ -1012,7 +1012,11 @@ vec3 BackdropFeathered(vec3 c, float z, float s, vec2 px, vec2 size)
 			vec2 inOff = off * 2.0;
 			float mIn = BackdropWallMatte(px + inOff, size, SceneDepth(px + inOff, size), s, dummyUv);
 			float w = (1.0 - smoothstep(0.02, 0.2, mIn)) * (1.0 - smoothstep(0.02, 0.2, m));  // taps that are clearly the subject
-			inside += LoadLin(px + inOff, size) * w, insideW += w;
+			vec3 tapC = LoadLin(px + inOff, size);
+			inside += tapC * w, insideW += w;
+			// what stood behind the subject in the game (sky, a wall): taps that are clearly backdrop, both near and further out
+			float wb = smoothstep(0.8, 0.98, mIn) * smoothstep(0.8, 0.98, m);
+			behind += tapC * wb, behindW += wb;
 		}
 		// The averaged matte is steepened so the backdrop reaches a little into the subject's outline: the outermost
 		// pixels of hair are blended with what was behind them in the game (bright sky showed as a grainy fringe on a
@@ -1020,8 +1024,18 @@ vec3 BackdropFeathered(vec3 c, float z, float s, vec2 px, vec2 size)
 		float edge = smoothstep(0.08, 0.55, t / 9.0);  // (was 0.12 .. 0.62: the outermost rim pixel stayed)
 		// On the outline the game's own pixels mix in what stood behind the subject (sky, a wall): there the subject's colour is
 		// taken from just inside its outline instead, so no rim of the old background shows against the backdrop.
+		float cover = 1.0 - edge;
+		// Colour matting on the outline (2026-12-06, the user: "black backdrop, pixelated white outline of our character"): the coarse,
+		// jittering depth counts single pixels of the old sky beside hair as subject, so they showed as light specks on a dark
+		// backdrop. Where both the subject's colour (inside) and the old background's (behind) are known, each outline pixel's
+		// coverage is also limited by how much it looks like the subject rather than the old background (alpha along B -> F).
+		if (t > 0.05 && t < 8.95 && insideW > 0.5 && behindW > 0.5) {
+			vec3 F = inside / insideW, B = behind / behindW, d = F - B;
+			float dd = dot(d, d);
+			if (dd > 0.0015) cover = min(cover, smoothstep(0.15, 0.75, clamp(dot(c - B, d) / dd, 0.0, 1.0)));
+		}
 		if (t > 0.05 && insideW > 0.5) c = mix(c, inside / insideW, smoothstep(0.0, 0.35, t / 9.0));
-		c = mix(c, BackdropColorUv(wuv), edge);
+		c = mix(BackdropColorUv(wuv), c, cover);
 	}
 	return ApplyAtmosFogAt(c, z, px, size);
 }vec3 ViewPos(vec2 px, float z, vec2 size)

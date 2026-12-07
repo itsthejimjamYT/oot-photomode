@@ -338,7 +338,7 @@ static int Run(int argc, wchar_t** argv)
 		if (!fs::exists(here / L"pm_core.dll")) return Fail(L"pm_core.dll not found next to this exe");
 		return zelda::Run(here);
 	}
-	std::wcout << L"Photomode launcher 1.0.2 (single-player / offline games only)\n\n";
+	std::wcout << L"Photomode launcher 2.0.0 (single-player / offline games only)\n\n";
 	std::wstring target, launchExe, launchArgs;
 	bool         wait = false, force = false, remove = false;
 	std::wstring engineSupport;

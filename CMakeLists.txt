@@ -99,6 +99,7 @@ if(PM_BUILD_CORE)
 		core/src/Restart.cpp
 		core/src/TiledShot.cpp
 		core/src/LensFx.cpp
+		core/src/VideoRecorder.cpp
 		core/src/InputBlock.cpp
 		core/src/LoaderInstall.cpp
 		core/src/DxbcPatch.cpp
@@ -112,7 +113,9 @@ if(PM_BUILD_CORE)
 		"${PM_GEN}/film_frag_spv.h" "${PM_GEN}/film_vert_spv.h" "${PM_GEN}/film_glsl.h" "${PM_GEN}/depth_resolve_spv.h" "${PM_GEN}/depth_resolve_ms_spv.h")
 	target_include_directories(pm_core PRIVATE core/src third_party/imgui_vulkan ${Stb_INCLUDE_DIR} "${PM_GEN}")
 	target_compile_definitions(pm_core PRIVATE VK_NO_PROTOTYPES IMGUI_IMPL_VULKAN_NO_PROTOTYPES)
-	target_link_libraries(pm_core PRIVATE pm_logic imgui::imgui minhook::minhook Vulkan::Headers d3d9 d3d11 d3d12 dxgi opengl32 d3dcompiler psapi dbghelp)
+	target_link_libraries(pm_core PRIVATE pm_logic imgui::imgui minhook::minhook Vulkan::Headers d3d9 d3d11 d3d12 dxgi opengl32 d3dcompiler psapi dbghelp mfplat mfreadwrite mfuuid mmdevapi ole32 delayimp)
+	# (video recording: Media Foundation is loaded only when a recording starts, so Windows editions without it still load pm_core)
+	target_link_options(pm_core PRIVATE /DELAYLOAD:mfplat.dll /DELAYLOAD:mfreadwrite.dll)
 
 	# universal camera: DXBC patch + checksum, checked on a WARP device with stream output
 	add_executable(pm_ucam_tests tests/UcamTests.cpp core/src/DxbcPatch.cpp)

@@ -27,6 +27,8 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cwctype>
+#include <cwchar>
 #include <cstring>
 #include <format>
 #include <fstream>
@@ -69,6 +71,11 @@ namespace pm
 			std::string s(static_cast<std::size_t>(n), '\0');
 			WideCharToMultiByte(CP_UTF8, 0, w.c_str(), static_cast<int>(w.size()), s.data(), n, nullptr, nullptr);
 			return s;
+		}
+
+		std::wstring Widen(const std::string& t)
+		{
+			return std::wstring(t.begin(), t.end());  // (take names are plain ASCII)
 		}
 
 		// pm_autotest.txt containing "adapter" runs the adapter test (stages 100+) instead of the full one
@@ -184,16 +191,42 @@ namespace pm
 		if (_dllDir.filename() == L"x86") _dllDir = _dllDir.parent_path();  // the 32-bit build shares dist's settings, logs and captures
 		GetModuleFileNameW(nullptr, buf, MAX_PATH);
 		_exeStem = std::filesystem::path(buf).stem().wstring();
+		// Longshot 4.0 renamed its game exe to longshot-game.exe: keep the name "longshot" for the settings keys, the log,
+		// Save States and replays, so 3.2's files go on working.
+		if (_wcsicmp(_exeStem.c_str(), L"longshot-game") == 0) _exeStem = L"longshot";
 
 		log::Init(_dllDir / (L"pm_core." + _exeStem + L".log"));
 		crash::Install(a_self, _dllDir.wstring());
 		log::Info("Photomode {} injected into {}", "0.2.0", Narrow(_exeStem));
+		rec::LabMuteFromEnv();
+		rec::InstallAudioTap();
 		loader::CleanUp();
 		{  // loaded by the Always Ready loader with the game: hooks only, until photomode.exe attaches
 			wchar_t v[4]{};
 			_dormant = GetEnvironmentVariableW(L"PM_DORMANT", v, 4) > 0 && v[0] == L'1';
 			_attachEvent = CreateEventW(nullptr, TRUE, FALSE, std::format(L"Local\\pm_attach_{}", GetCurrentProcessId()).c_str());
 			if (_dormant) log::Info("dormant: loaded with the game (Always Ready); waiting for photomode.exe to attach");
+			// Replay (Motion tab): a recorded take only plays back right when the game runs its own whole 60-a-second steps.
+			// That is the game's HOS_REALTIME_STEP=0 start switch; set while the game runs it gives slow motion (lab,
+			// 2026-12-03), so it can be set here, before the game's renderer reads its options. Only with PM_REPLAY_STEP=1 in the
+			// environment: the slow motion turned out to be the lab drawing 20 frames a second (locked screen), so the
+			// switch is flipped per take instead (ReplayStep).
+			if (_dormant && _wcsicmp(_exeStem.c_str(), L"longshot") == 0) {
+				wchar_t have[8]{}, off[4]{};
+				const bool userSet = GetEnvironmentVariableW(L"HOS_REALTIME_STEP", have, 8) > 0 || GetLastError() != ERROR_ENVVAR_NOT_FOUND;
+				const bool disabled = !(GetEnvironmentVariableW(L"PM_REPLAY_STEP", off, 4) > 0 && off[0] == L'1');  // (opt-in: the switch is flipped while a take runs instead)
+				if (!userSet && !disabled) {
+					SetEnvironmentVariableW(L"HOS_REALTIME_STEP", L"0");
+					int crts = 0;
+					for (const wchar_t* crt : { L"ucrtbase.dll", L"msvcrt.dll" })  // (each C runtime keeps its own copy of the environment)
+						if (const HMODULE m = GetModuleHandleW(crt))
+							if (auto* put = reinterpret_cast<int (*)(const char*, const char*)>(GetProcAddress(m, "_putenv_s")))
+								crts += put("HOS_REALTIME_STEP", "0") == 0;
+					log::Info("replay: the game's whole-step mode asked for at start (HOS_REALTIME_STEP=0, {} C runtimes told)", crts);
+				} else {
+					log::Info("replay: the game's step mode left alone ({})", disabled ? "switched per take instead; PM_REPLAY_STEP=1 sets it at start" : "HOS_REALTIME_STEP is already set");
+				}
+			}
 		}
 
 		_cfg.Load(_dllDir, _exeStem);
@@ -413,6 +446,7 @@ namespace pm
 	void Photomode::OnPresentVk(void* swapchain, HWND hwnd, std::uint32_t w, std::uint32_t h)
 	{
 		_vkFrame = true;
+		_vkSeen = true;
 		_vkKey = swapchain;
 		_vkHwnd = hwnd;
 		_vkW = w;
@@ -479,7 +513,14 @@ namespace pm
 		_initAttempts = 0;
 	}
 
-	void Photomode::OnPresent(IDXGISwapChain* sc) { Frame(sc, nullptr, nullptr); }
+	// A game that presents through Vulkan keeps photomode on Vulkan: Longshot's frame generation (Streamline) also has a DXGI swap
+	// chain, and when frame generation switched off for a photo its present could come before the new Vulkan swapchain's, so
+	// photomode built a DirectX 12 overlay on it and the game hung (lab runs lt1 / lt2, 2026-12-07)
+	void Photomode::OnPresent(IDXGISwapChain* sc)
+	{
+		if (_vkSeen) return;
+		Frame(sc, nullptr, nullptr);
+	}
 	void Photomode::OnPresentGL(HDC dc) { Frame(nullptr, nullptr, dc); }
 	void Photomode::OnPresent9(::IDirect3DDevice9* dev) { Frame(nullptr, dev, nullptr); }
 
@@ -878,8 +919,15 @@ namespace pm
 				if (print() != before) _sceneAutoEdit = true;
 			}
 			RecordSceneUndoIfChanged();
+			RecordLightUndoIfChanged();
 			// Move items live while dragging (HoldItemRoots / transform updates them smoothly in-place without respawning)
-			hookshot::SetSceneActors(_sceneActors, sampleJoints);
+			if (_replayStandIns.empty()) hookshot::SetSceneActors(_sceneActors, sampleJoints);
+			else {  // (the replay's stand-ins are spawned like Studio characters, but are not in the Studio list or Save States)
+				std::vector<hookshot::SceneActor> all(_sceneActors.begin(), _sceneActors.end());
+				for (const auto& a : _replayStandIns)
+					if (all.size() < hookshot::kMaxSceneActors) all.push_back(a);
+				hookshot::SetSceneActors(all, sampleJoints);
+			}
 		}
 		UpdateWorldLights();  // the world-placed lights into the shader's view space (this frame's camera)
 		StepLightScan();  // (may move the focus point: before the film parameters and the autofocus probe use it)
@@ -887,7 +935,7 @@ namespace pm
 		UpdateFocusTrack();
 		RecordShownCamera();
 		FilmParams film = MakeFilm();
-		if (_renderer && _cameraOn && _depthEnabled && !(_camPathPlaying && (!_cs.dof || _camPathFocusM > 0.0F || (_focusTrackMode > 0 && _focusTrackDistM > 0.0F)))) {  // universal autofocus
+		if (_renderer && _cameraOn && _depthEnabled && !(_camPathPlaying && (!_cs.dof || _camPathFocusM > 0.0F || (_focusTrackDistM > 0.0F)))) {  // universal autofocus
 			float pu = film.focusU, pv = film.focusV;
 			if (film.rotate == 0.0F && film.viewW > 0 && film.viewH > 0) {  // the depth covers only the emulator's picture
 				pu = (pu * static_cast<float>(_bbWidth) - film.viewX) / film.viewW;
@@ -895,6 +943,8 @@ namespace pm
 			}
 			if (pu >= 0 && pu <= 1 && pv >= 0 && pv <= 1) _renderer->RequestDepthProbe(pu, pv);
 		}
+		UpdateRecording();
+		UpdateReplay();
 		if (_renderer) {
 			CaptureRequest req;
 			req.color = capture;
@@ -1001,7 +1051,7 @@ namespace pm
 					maskLutsChanged = true;
 				}
 				std::array<float, 40> fxPack{};
-				const bool fxActive = _cameraOn && (!_sceneFx.empty() || _fxFog > 0.001F || _fxRain > 0.001F || _fxSnow > 0.001F || _fxLightning > 0.001F || _fxClouds > 0.001F);
+				const bool fxActive = _cameraOn && (!_sceneFx.empty() || !_replayFx.empty() || _fxFog > 0.001F || _fxRain > 0.001F || _fxSnow > 0.001F || _fxLightning > 0.001F || _fxClouds > 0.001F);
 				if (fxActive) {
 					fxPack[0] = 1.0F;
 					// (1..3 and 11..15 were the one placed smoke / explosion / sparks: now separate objects, FxObjectPack)
@@ -1055,7 +1105,7 @@ namespace pm
 				fxPack[17] = std::clamp(_fxFogBright, 0.0F, 1.0F);
 				// placed effects (smoke, explosion, sparks, fire ...): each its own object, view-space position + size (row 36 texels 128..)
 				std::array<float, 121> fxObjPack{};
-				if (fxActive && !_sceneFx.empty()) fxObjPack = FxObjectPack();
+				if (fxActive && (!_sceneFx.empty() || !_replayFx.empty())) fxObjPack = FxObjectPack();
 				const auto lensPack = LensPack();  // LENS EFFECTS (bloom, chromatic aberration)
 				const std::size_t lutBytes = 33U * 33U * (33U + kLutExtraRows + kLutMaskRows) * 4U;
 				if (maskLutsChanged || key != _lutKey || _lutData.size() != lutBytes || _lutRigVersion != _rigVersion || _lutRot != rot ||
@@ -1185,7 +1235,7 @@ namespace pm
 			f.viewH = place ? ds.dispH : 0.0F;
 		}
 		f.focusDistM = _afMode ? (_afLockM > 0 ? _afLockM : -1.0F) : static_cast<float>(cam::kFocusM[static_cast<std::size_t>(_cs.focus)]);  // (-1: the shader autofocuses)
-		if (_focusTrackMode > 0 && _focusTrackDistM > 0.0F) f.focusDistM = _focusTrackDistM;
+		if (_focusTrackDistM > 0.0F) f.focusDistM = _focusTrackDistM;
 		if (_camPathPlaying && _camPathFocusM > 0.0F) f.focusDistM = _camPathFocusM;
 		// Blur must match the framing on screen. If photomode drives the game's FOV, that is the lens; otherwise the
 		// image is the game's own FOV, so use the focal length that gives that FOV on this sensor.
@@ -1226,7 +1276,7 @@ namespace pm
 		{
 			// gather radius: the larger of the blur of something very close and of infinity, capped for speed
 			const double fm = effFocal * 0.001, A = fm * zoom / n * fill;
-			const bool fixedFocus = (_focusTrackMode > 0 && _focusTrackDistM > 0.0F) || (_camPathPlaying && _camPathFocusM > 0.0F);
+			const bool fixedFocus = (_focusTrackDistM > 0.0F) || (_camPathPlaying && _camPathFocusM > 0.0F);
 			const double s = std::max((_afMode && !fixedFocus) ? 3.0 : (f.focusDistM > 0 ? f.focusDistM : 1e5), fm * 1.05);
 			auto         coc = [&](double z) { return std::abs(A * fm * (z - s) / (z * (s - fm))) / (sensor.widthMm * 0.001) * _bbWidth * 0.5; };
 			// (the Vulkan blur reads prefiltered copies of the picture, so its discs can be big: 8% of the width. Elsewhere 3%.)
@@ -1364,7 +1414,7 @@ namespace pm
 		const float st = _recipeStrength / 100.0F;
 		f.clarity = std::clamp(static_cast<float>(rec.clarity) * st + _gradeAdjustments.clarity +
 			_gradeAdjustments.basicClarity / 20.0F, -5.0F, 5.0F);
-		const bool fxActive = _cameraOn && (!_sceneFx.empty() || _fxFog > 0.001F || _fxRain > 0.001F || _fxSnow > 0.001F || _fxLightning > 0.001F || _fxClouds > 0.001F);
+		const bool fxActive = _cameraOn && (!_sceneFx.empty() || !_replayFx.empty() || _fxFog > 0.001F || _fxRain > 0.001F || _fxSnow > 0.001F || _fxLightning > 0.001F || _fxClouds > 0.001F);
 		f.gradeOn = (rec.strength > 0 && st > 0) || f.clarity != 0.0F || _gradeAdjustments.HasColorAdjustments() ||
 			(_importedLut && _gradeAdjustments.lutAmount > 0) || !_editorMasks.empty() || fxActive || LensFxActive() /* LENS EFFECTS: they read the LUT row */ ? 1.0F : 0.0F;
 		f.lutN = 33.0F;
@@ -1383,6 +1433,25 @@ namespace pm
 		if (_hotsample.HandleMessage(w, m, wp, lp, r)) return r;
 		// Keys pressed in the camera are not the game's, and photomode's own hotkeys never are (F10 must not also open a
 		// mod's console). Alt+F4 and friends still work: Windows handles those.
+		if (_cameraOn && _takeNaming.load(std::memory_order_relaxed)) {  // naming a take: every key goes to the name
+			if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
+				if (wp == VK_ESCAPE) { EndTakeName(false); return 0; }
+				if (wp == VK_RETURN) { EndTakeName(true); return 0; }
+				if (wp == VK_BACK) {
+					std::scoped_lock l(_durTypeLock);
+					if (!_takeNameStr.empty()) _takeNameStr.pop_back();
+				}
+				return 0;
+			}
+			if (m == WM_CHAR) {
+				const auto c = static_cast<wchar_t>(wp);
+				std::scoped_lock l(_durTypeLock);
+				// (letters, digits, space and - _ ( ) . ' ! only: the name becomes a file name)
+				if (c < 128 && (std::iswalnum(c) || std::wcschr(L" -_().'!&", c)) && _takeNameStr.size() < 48) _takeNameStr.push_back(static_cast<char>(c));
+				return 0;
+			}
+			if (m == WM_KEYUP || m == WM_SYSKEYUP) return 0;
+		}
 		if (_cameraOn && _timeTyping.load(std::memory_order_relaxed)) {
 			if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
 				std::scoped_lock l(_timeTypeLock);
@@ -1551,6 +1620,12 @@ namespace pm
 					const float dpiScale = std::max(1.0F, _clientH / 1080.0F);
 					_mouseX = std::clamp(_mouseX + static_cast<float>(mo.lLastX) * _mouseScaleX * s_osSpeed * dpiScale, 0.0F, _clientW - 1);
 					_mouseY = std::clamp(_mouseY + static_cast<float>(mo.lLastY) * _mouseScaleY * s_osSpeed * dpiScale, 0.0F, _clientH - 1);
+				} else if (pointer && (mo.usFlags & MOUSE_MOVE_ABSOLUTE) && !_osCursor) {  // remote desktop, pen tablets, scripted input: absolute places
+					POINT pt{};
+					if (GetCursorPos(&pt) && ScreenToClient(w, &pt)) {
+						_mouseX = std::clamp(static_cast<float>(pt.x) * _mouseScaleX, 0.0F, _clientW - 1);
+						_mouseY = std::clamp(static_cast<float>(pt.y) * _mouseScaleY, 0.0F, _clientH - 1);
+					}
 				}
 				if (pointer || hideMotionCursor) return DefWindowProcW(w, m, wp, lp);
 			}
@@ -1674,8 +1749,23 @@ namespace pm
 		vkdepth::SetHudHidden(hud::Hidden());
 		if (_cameraOn && _panelOpen && ActiveTabName() == "Studio") hookshot::WatchWorld();  // the game's characters, ready for a click  // (Vulkan games: the same switch as the D3D HUD filter; also while the game is not focused, or a photo taken then keeps the HUD)
 		if (!GameHasFocus()) return;
+		// a file picker (LUT / recipe import, photo folder) runs in the game's own process, so the game still reads as in front:
+		// nothing typed or clicked in it may reach photomode or the camera (the user 2026-12-07: "the game is taking mouse clicks
+		// through the explorer and changing settings")
+		if (FileDialogOpen()) {
+			(void)_cfg.s.hotkeys.Poll(keys, now);
+			hookshot::SetFlyPaused(true);
+			return;
+		}
 		if (emu::Injecting()) return;  // photomode is pressing the emulator's pause key: not the user's keys
 
+		if (_takeNaming.load(std::memory_order_relaxed)) {  // (typed letters are not hotkeys or fly keys meanwhile)
+			(void)_cfg.s.hotkeys.Poll(keys, now);
+			hookshot::SetFlyPaused(true);
+			_escWasDown = keys.IsDown(kVkEscape);
+			if (!_cameraOn) EndTakeName(false);
+			return;
+		}
 		const bool bxWas = _bx.mode != 0;
 		hookshot::SetFlyPaused(_cameraOn && _helpOpen);
 		ucam::SetMenuKeys(_cameraOn && (_panelOpen || _helpOpen));  // the arrows drive the menu, not the universal camera's look
@@ -1707,6 +1797,47 @@ namespace pm
 			}
 			_undoKeyDown = zDown;
 			_redoKeyDown = rDown;
+		} else if (_cameraOn && _panelOpen && !_helpOpen && ActiveTabName() == "Lights" && !_bx.mode && !_durTyping) {
+			const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+			const bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+			const bool zDown = ctrl && !shift && keys.IsDown('Z');
+			const bool rDown = ctrl && !shift && keys.IsDown('Y');
+			if (zDown && !_undoKeyDown && !UndoLights()) Notify("Nothing to undo");
+			if (rDown && !_redoKeyDown && !RedoLights()) Notify("Nothing to redo");
+			_undoKeyDown = zDown;
+			_redoKeyDown = rDown;
+		} else if (TimelineShown() && !_helpOpen && !_bx.mode && !_durTyping && !_takeNaming.load() && GameHasFocus()) {
+			// Replay tab: Ctrl+Z / Ctrl+Y undo, I / O set the In / Out range (Ctrl clears it), Delete removes the selected key
+			const bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+			const bool now6[8]{ keys.IsDown('I'), keys.IsDown('O'), keys.IsDown(VK_DELETE) || keys.IsDown(VK_BACK), ctrl && keys.IsDown('Z'), ctrl && keys.IsDown('Y'), ctrl,
+				keys.IsDown(VK_HOME), keys.IsDown(VK_END) };
+			const auto edge = [&](int i) { return now6[i] && !_tlKeyWas[i]; };
+			// Home / End: the start / the end of the recording (the take, or the last key); playing on from the start if it was playing
+			if (edge(6) || edge(7)) {
+				const bool was = _tlPlaying;
+				if (was) TlStop(false);
+				double end = TlRangeEnd();
+				if (_tlUseTake) if (const auto st = hookshot::WorldReplayStatus(); st.loaded && st.duration > 0) end = st.duration;
+				TlApplyAt(edge(6) ? 0.0 : end, false);
+				if (was && edge(6)) TlPlay();
+			}
+			if (!_tlPlaying) {
+				if (edge(0)) TlSetRange(false, ctrl);
+				if (edge(1)) TlSetRange(true, ctrl);
+				if (edge(2)) {
+					if (TlSelEase()) TlDeleteKey(), Notify("Key deleted");
+				}
+				if (edge(3)) {
+					if (_tlUndo.empty()) Notify("Nothing to undo");
+					else _tlRedo.push_back(_tl), _tl = _tlUndo.back(), _tlUndo.pop_back(), _tlKey = -1, Notify("Undone");
+				}
+				if (edge(4)) {
+					if (_tlRedo.empty()) Notify("Nothing to redo");
+					else _tlUndo.push_back(_tl), _tl = _tlRedo.back(), _tlRedo.pop_back(), _tlKey = -1, Notify("Redone");
+				}
+			}
+			for (int i = 0; i < 8; ++i) _tlKeyWas[i] = now6[i];
+			_undoKeyDown = _redoKeyDown = false;
 		} else {
 			_undoKeyDown = _redoKeyDown = false;
 		}
@@ -1738,7 +1869,9 @@ namespace pm
 		case Action::CleanView:
 			if (_adapter.CanPoseOnScreen() && _cfg.s.hotkeys.Get(Action::CleanView) == _cfg.s.hotkeys.Get(Action::PoseMode)) break;
 			_clean = !_clean;
+			if (!_clean && _cleanPanelWas) SetPanelOpen(true), _cleanPanelWas = false;  // (back as it was)
 			if (_clean) {
+				_cleanPanelWas = _panelOpen;
 				if (_bx.mode) EndBlenderXform(true);
 				if (_poseMode) SetPoseMode(false);
 				if (_focusPicking) SetFocusPicking(false);
@@ -1760,6 +1893,9 @@ namespace pm
 		case Action::PreviewBlur:
 			_otherBlurOff = !_otherBlurOff;
 			Notify(_otherBlurOff ? "Blur off in the preview (photos keep it; B turns it back on)" : "Blur shown in the preview");
+			break;
+		case Action::RecordGameplay:
+			ToggleGameplayRecording();
 			break;
 		case Action::SnapLight: {  // the selected light (else the last one) snaps to / lets go of the camera; with no light, a new one is added snapped
 			if (_wl.empty() && !AddWorldLight(_wlAddType)) break;
@@ -1860,7 +1996,11 @@ namespace pm
 		if (on) {
 			_openDayTimeSec = 0.0;
 			_openDayTimeValid = hookshot::ClockSeconds(_openDayTimeSec);
+			if (_takeNamePending) BeginTakeName();
 			_dayTimeChanged = false;
+			// the time of day stops while the camera is up (the user 2026-12-06: "when we enter photomode lets make it so daytime
+			// stops advancing automatically"): Hold Daytime starts On, and can be switched off on the Time / Weather page
+			_holdDayPending = true;
 			AutoRig(true);
 			{  // (once: how this game draws a frame on Vulkan, for the HUD filter)
 				static bool dumped = false;
@@ -1897,6 +2037,10 @@ namespace pm
 			_sceneRedo.clear();
 			_sceneLastSnap.clear();
 			_sceneSnapInit = false;
+			_wlUndo.clear();
+			_wlRedo.clear();
+			_wlLastSnap.clear();
+			_wlSnapInit = false;
 			_sceneEditing = false;
 			_sceneActorSel = 0;
 			_sceneDrag.reset();
@@ -1914,9 +2058,9 @@ namespace pm
 			_timeTyping.store(false, std::memory_order_relaxed);
 			_durTyping.store(false, std::memory_order_relaxed);
 			_focusTrackMode = 0;
-			_focusTrackActorId = 0;
-			_focusTrackSpotValid = false;
+			_focusTargetValid = _focusRetarget = false;
 			_focusTrackDistM = 0.0F;
+			_tlFocusOv = {};
 			{
 				std::scoped_lock l(_timeTypeLock);
 				_timeTypeStr.clear();
@@ -1937,6 +2081,7 @@ namespace pm
 			_lwDrag = -1;
 			_dayHour = -1;
 			_draggingDayHour = false;
+			_holdDayPending = false;
 			hookshot::SetDaytimeHeld(false);
 			if (_gameWeather != 0) {  // the game's own weather comes back (it blends over a few seconds)
 				_gameWeather = 0;
@@ -2264,6 +2409,11 @@ namespace pm
 		_camPathElapsed = 0.0;
 		_camPathPlaying = true;
 		_camPathWasClean = _clean;
+		// Record: the move goes into a video file. The menus are always hidden for it (the file holds what is on screen).
+		_camPathHideUiWas = _camPathHideUi;
+		_recFromPath = _camPathRecord && StartRecording(L"motion");
+		_replayFromPath = _replayWithMove && _replayState == 0 && _replaySel >= 0 && StartReplay();
+		if (_recFromPath) _camPathHideUi = true;
 		_camPathEscPrev = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
 		_camPathSpacePrev = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
 		_camPathFocusM = !_focusPathActive.empty() ? static_cast<float>(std::clamp(_focusPathActive[0].value, 0.15, 250.0)) : 0.0F;
@@ -2287,6 +2437,11 @@ namespace pm
 	void Photomode::StopCameraPath(bool notify)
 	{
 		if (!_camPathPlaying) return;
+		if (_tlPlaying) {  // (Esc / camera off while the timeline plays: the take holds where it is)
+			_tlPlaying = false;
+			if (_tlExporting) _tlExporting = false, _tlEnd = _tlEndWas;
+			if (_tlUseTake && hookshot::WorldReplayStatus().state == 2) hookshot::WorldReplayPause(true);
+		}
 		if (_camPathFocusM > 0.0F && _afMode) {
 			_afLockM = _camPathFocusM;
 			PmCameraPose cp{};
@@ -2295,6 +2450,8 @@ namespace pm
 		}
 		_camPathFocusM = 0.0F;
 		_camPathPlaying = false;
+		if (_replayFromPath) StopReplay(false);
+		_replayFromPath = false;
 		hookshot::SetCameraPathActive(false);
 		_colValid = _colFloorValid = false;  // the camera is somewhere else now: the collision measures again from here
 		hookshot::SetFloorLimit(false, 0.0);
@@ -2302,12 +2459,424 @@ namespace pm
 			_clean = _camPathWasClean;
 			if (_hwnd) PostMessageW(_hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(_hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
 		}
+		_camPathHideUi = _camPathHideUiWas;
+		if (_recFromPath) StopRecording();
+		_recFromPath = false;
 		if (notify) Notify("Camera motion stopped");
 		log::Info("campath: stopped at {:.2f}s", _camPathElapsed);
 	}
 
+	bool Photomode::StartRecording(const std::wstring& tag)
+	{
+		if (_rec) {
+			Notify(_rec->Finished() ? "The last video is still being closed" : "Already recording", true);
+			return false;
+		}
+		if (!_renderer || std::string_view(_renderer->Api()) != "Vulkan") {
+			Notify("Video recording works in Hookshot / Longshot (Vulkan) only", true);
+			return false;
+		}
+		auto path = MakeCapturePath(_cfg.OutputDir(), _exeStem, tag);
+		path.replace_extension(L".mp4");
+		std::string err;
+		// the video is the framing aspect's part of the picture, not the screen with bars (even sizes: H.264 needs them)
+		auto crop = cam::CropRect(static_cast<int>(_bbWidth), static_cast<int>(_bbHeight), _cs.aspect);
+		if (crop.w <= 0 || crop.h <= 0) crop = { 0, 0, static_cast<int>(_bbWidth), static_cast<int>(_bbHeight) };
+		crop.w &= ~1, crop.h &= ~1;
+		_renderer->SetRecordCrop(crop.x, crop.y, crop.w, crop.h);
+		_rec = rec::Recorder::Start(path, _recFps, _recAudio, static_cast<std::uint32_t>(crop.w), static_cast<std::uint32_t>(crop.h), err, _recSystemAudio);
+		_recArmMs = GetTickCount64();
+		if (!_rec) {
+			Notify("Video recording could not start: " + err, true);
+			log::Info("record: could not start: {}", err);
+			return false;
+		}
+		return true;
+	}
+
+	void Photomode::StopRecording()
+	{
+		if (_rec) _rec->Stop();  // (the file is closed in the background: UpdateRecording reports it)
+	}
+
+	// ---- Replay (Motion tab): the world recorded and drawn again (hookshot::WorldReplay*) -------------------------------
+	// F11 (or GAMEPLAY) records every character, monster, Link and his gear as the game draws them, with the game's sound;
+	// Play Take draws the take again with the live game while the camera flies freely (2026-12-04, the user: "all characters,
+	// NPCs, monsters ... the entire world really, to be able to replay properly").
+	bool Photomode::ReplayAvailable() const
+	{
+		return hookshot::IsLongshot();
+	}
+	void Photomode::ReplayStep(bool) {}  // (the input-recording replay's 60 lock: not needed by the world replay)
+	void Photomode::RefreshReplayTakes()
+	{
+		const std::filesystem::path keep = _replaySel >= 0 && static_cast<std::size_t>(_replaySel) < _replayTakes.size() ? _replayTakes[static_cast<std::size_t>(_replaySel)] : std::filesystem::path();
+		_replayTakes.clear();
+		std::error_code ec;
+		for (std::filesystem::directory_iterator it(_dllDir / L"replays", ec), end; !ec && it != end; it.increment(ec))
+			if (it->is_regular_file(ec) && it->path().extension() == L".pmworld") _replayTakes.push_back(it->path());
+		std::sort(_replayTakes.begin(), _replayTakes.end(), [](const auto& a, const auto& b) { return a.filename() > b.filename(); });
+		_replaySel = _replayTakes.empty() ? -1 : 0;
+		for (std::size_t i = 0; i < _replayTakes.size(); ++i)
+			if (_replayTakes[i] == keep) _replaySel = static_cast<int>(i);
+	}
+	void Photomode::BeginTakeName()
+	{
+		_takeNamePending = false;
+		if (_takeNameFile.empty() || !std::filesystem::exists(_takeNameFile)) return;
+		{
+			std::scoped_lock l(_durTypeLock);
+			_takeNameStr.clear();
+		}
+		_takeNaming = true;
+	}
+	void Photomode::EndTakeName(bool a_save)
+	{
+		if (!_takeNaming.exchange(false)) return;
+		std::string name;
+		{
+			std::scoped_lock l(_durTypeLock);
+			name = _takeNameStr;
+		}
+		while (!name.empty() && (name.back() == ' ' || name.back() == '.')) name.pop_back();
+		while (!name.empty() && name.front() == ' ') name.erase(name.begin());
+		if (!a_save || name.empty()) return;
+		const auto dir = _takeNameFile.parent_path();
+		auto to = dir / (Widen(name) + L".pmworld");
+		for (int k = 2; std::filesystem::exists(to) && k < 100; ++k) to = dir / (Widen(std::format("{} ({})", name, k)) + L".pmworld");
+		if (hookshot::WorldReplayStatus().state == 2) StopReplay(false);
+		hookshot::WorldReplayClose();  // (the take just saved is open: Windows refuses to rename a mapped file)
+		rec::TakeAudioOff();
+		std::error_code ec;
+		std::filesystem::rename(_takeNameFile, to, ec);
+		if (ec) { Notify("The take could not be renamed", true); log::Info("replay: rename failed: {}", ec.message()); return; }
+		auto wavFrom = _takeNameFile, wavTo = to;
+		wavFrom.replace_extension(L".wav"), wavTo.replace_extension(L".wav");
+		std::filesystem::rename(wavFrom, wavTo, ec);
+		wavFrom.replace_extension(L".emits"), wavTo.replace_extension(L".emits");
+		std::filesystem::rename(wavFrom, wavTo, ec);
+		wavFrom.replace_extension(L".map"), wavTo.replace_extension(L".map");
+		std::filesystem::rename(wavFrom, wavTo, ec);
+		log::Info("replay: take named '{}'", Narrow(to.wstring()));
+		_takeNameFile = to;
+		RefreshReplayTakes();
+		for (std::size_t i = 0; i < _replayTakes.size(); ++i)
+			if (_replayTakes[i] == to) _replaySel = static_cast<int>(i);
+		Notify(std::format("Take named \"{}\"", Narrow(to.stem().wstring())));
+	}
+	void Photomode::ToggleGameplayRecording()
+	{
+		if (!ReplayAvailable()) { Notify("Gameplay recording needs Longshot", true); return; }
+		const auto st = hookshot::WorldReplayStatus();
+		if (st.state == 1) {
+			hookshot::WorldReplayStopRecording();
+			const auto sound = rec::TakeAudioStop();
+			_replayState = 0;
+			RefreshReplayTakes();
+			for (std::size_t i = 0; i < _replayTakes.size(); ++i)
+				if (_replayTakes[i] == _replayRecFile) _replaySel = static_cast<int>(i);
+			const auto after = hookshot::WorldReplayStatus();
+			log::Info("replay: take saved '{}' ({:.1f} s, {} skeletons, sound {:.1f} MB)", Narrow(_replayRecFile.wstring()), after.duration, after.tracks, static_cast<double>(sound) / 1048576.0);
+			Notify(std::format("Take saved: {:.1f} s (the Replay tab plays it)", after.duration));
+			_takeNameFile = _replayRecFile;  // (the user 2026-12-04: "pops up a window where we can name the take")
+			if (_cameraOn) BeginTakeName();
+			else _takeNamePending = true;
+			return;
+		}
+		if (st.state == 2) StopReplay(false);
+		if (TimeFrozen()) FreezeTime(false);  // (a take is the game running)
+		std::error_code ec;
+		std::filesystem::create_directories(_dllDir / L"replays", ec);
+		SYSTEMTIME t{};
+		GetLocalTime(&t);
+		_replayRecFile = _dllDir / L"replays" / std::format(L"take_{:04}{:02}{:02}_{:02}{:02}{:02}.pmworld", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+		if (!hookshot::WorldReplayRecord(_replayRecFile)) { Notify("Could not start recording the world", true); return; }
+		auto wav = _replayRecFile;
+		wav.replace_extension(L".wav");
+		const bool sound = rec::TakeAudioStart(wav);
+		_replayState = 1;
+		log::Info("replay: recording the world to '{}' (sound {})", Narrow(_replayRecFile.wstring()), sound ? "on" : "not available");
+		Notify(sound ? "Recording gameplay: play, then press the key again to stop" : "Recording gameplay (no sound: the game's sound output is not known yet)");
+	}
+	void Photomode::ReplaySetClock()
+	{
+		const double c = hookshot::WorldReplayTakeClock();
+		if (c < 0 || !hookshot::CanSetDayHour()) return;
+		const int m = static_cast<int>(c / 60.0) % (24 * 60);
+		_dayHour = m / 60, _dayMinute = m % 60;  // (applied by UpdateDayHour, as the TIME slider does)
+		log::Info("replay: time of day set to the take's {:02}:{:02}", _dayHour, _dayMinute);
+	}
+	bool Photomode::StartReplay()
+	{
+		if (_replaySel < 0 || static_cast<std::size_t>(_replaySel) >= _replayTakes.size()) { Notify("No take yet: record gameplay first", true); return false; }
+		if (hookshot::WorldReplayStatus().state == 1) { Notify("Gameplay is being recorded: stop that first", true); return false; }
+		const auto& file = _replayTakes[static_cast<std::size_t>(_replaySel)];
+		if (!hookshot::WorldReplayOpen(file)) { Notify("That take could not be read", true); return false; }
+		if (const auto want = hookshot::WorldReplayTakeMap(), now = hookshot::WorldReplayCurrentMap(); !want.empty() && !now.empty() && want != now) {
+			Notify(std::format("That take was recorded in {}: go there to play it", want), true);
+			log::Info("replay: not played: take map '{}', current map '{}'", want, now);
+			return false;
+		}
+		if (TimeFrozen()) FreezeTime(false);  // (the game draws the take while it runs)
+		ReplaySetClock();
+		hookshot::WorldReplaySpeed(kReplaySpeeds[static_cast<std::size_t>(std::clamp(_replaySpeedSel, 0, static_cast<int>(kReplaySpeeds.size()) - 1))]);
+		hookshot::WorldReplayLoop(_replayLoop);
+		hookshot::WorldReplayPlay(true);
+		auto wav = file;
+		wav.replace_extension(L".wav");
+		_replaySound = rec::TakeAudioPlay(wav);
+		_replayState = hookshot::WorldReplayStatus().state;
+		_replayFrozePaused = false;
+		_replayStandIns.clear(), _replayStandInStep = 0, _replayStandInAt = NowSeconds() + 0.3, _replayRestartAt = 0, _replayStandInFirst = true, _replayMissing.clear();
+		log::Info("replay: playing '{}' (sound {})", Narrow(file.wstring()), _replaySound);
+		return _replayState == 2;
+	}
+	void Photomode::StopReplay(bool a_notify)
+	{
+		if (hookshot::WorldReplayStatus().state != 2) return;
+		hookshot::WorldReplayPlay(false);
+		rec::TakeAudioOff();
+		_replayState = 0;
+		_replayStandIns.clear(), _replayStandInStep = 0;
+		log::Info("replay: stopped ({})", rec::TakeAudioInfo());
+		if (a_notify) Notify("Replay stopped");
+	}
+	void Photomode::UpdateReplay()
+	{
+		hookshot::WorldReplayPresent();
+		if (hookshot::WorldReplayStatus().state == 1 && hookshot::WorldReplayMapChanged()) {
+			ToggleGameplayRecording();  // (stops and saves it)
+			Notify("The take ended at the map change (a take plays in one map)", true);
+		}
+		const auto st = hookshot::WorldReplayStatus();
+		_replayState = st.state;
+		if (st.state != 2) { _replayClockT = -1; _replayLootBlocked.clear(); _replayFx.clear(); return; }
+		// (the take's light: its time of day again whenever it starts over, loops or is wound back; the game's day runs on while it plays)
+		// (a loop or a jump back no longer puts the take's time of day back: the user 2026-12-07 wants to change time, weather and lights
+		// for a replay. The take sets its time once, when it is opened; Hold Daytime keeps it from running on.)
+		if (_replayClockT >= 0 && st.time < _replayClockT - 1.0) _replayLootBlocked.clear();
+		_replayClockT = st.time;
+		// (a bomb that went off in the take: drawn as photomode's own explosion where its track ends, growing for 0.3 s and fading
+		// out by 1.2 s. ESTIMATES, a look: 0.6 -> 2.6 m. The game's own explosion is not in the take)
+		const bool hadFx = !_replayFx.empty();
+		_replayFx.clear();
+		for (const auto& b2 : hookshot::WorldReplayBursts(1.2F)) {
+			if (b2.kind == 2) {
+				// a lit bomb: a small flame on its fuse, and a red glow round it that flashes faster as it is about to go off
+				// (ESTIMATES, a look: flame 0.09 m; glow 0.35 m; flashes at about 2 / (seconds left + 0.25) a second)
+				SceneFx flame;
+				flame.type = 3, flame.pos = b2.position, flame.radius = 0.065F, flame.amount = 0.95F, flame.seed = 3.0F + static_cast<float>(_replayFx.size());
+				flame.toCam = 0.02F;
+				_replayFx.push_back(flame);
+				SceneFx spark = flame;  // (and a few sparks flying off it)
+				spark.type = 2, spark.radius = 0.09F, spark.amount = 0.7F, spark.seed = 9.0F + static_cast<float>(_replayFx.size());
+				_replayFx.push_back(spark);
+				const float left = b2.age;
+				float glow;
+				if (left < 0) glow = 0.18F + 0.12F * std::sin(static_cast<float>(st.time) * 6.2832F * 1.2F);
+				else {
+					const float phase = -2.0F * 6.2832F * std::log(left + 0.25F);
+					const float s = 0.5F + 0.5F * std::sin(phase);
+					glow = (0.12F + 0.75F * s * s) * std::clamp(1.0F - left / 6.0F, 0.35F, 1.0F);
+				}
+				SceneFx red;
+				red.type = 6, red.pos = b2.middle, red.radius = 0.35F, red.amount = glow, red.hue = 0.0F, red.seed = 5.0F + static_cast<float>(_replayFx.size());
+				red.toCam = 0.3F;
+				_replayFx.push_back(red);
+				continue;
+			}
+			SceneFx fx;
+			fx.pos = b2.position;
+			const float grow = std::clamp(b2.age / 0.3F, 0.0F, 1.0F);
+			const float ease = 1.0F - (1.0F - grow) * (1.0F - grow);
+			if (b2.kind == 1) {  // (an enemy's death: a smoke puff 0.4 -> 1.2 m, gone by 1.2 s; ESTIMATE, a look)
+				fx.type = 0;
+				fx.pos[2] += 0.3F;
+				fx.radius = 0.4F + 0.8F * ease;
+				fx.amount = 0.8F * std::clamp(1.0F - std::max(0.0F, b2.age - 0.3F) / 0.9F, 0.0F, 1.0F);
+			} else {
+				fx.type = 1;
+				fx.radius = 0.6F + 2.0F * ease;
+				fx.amount = std::clamp(1.0F - std::max(0.0F, b2.age - 0.25F) / 0.95F, 0.0F, 1.0F);
+			}
+			fx.seed = 1.0F + static_cast<float>(_replayFx.size());
+			_replayFx.push_back(fx);
+		}
+		{  // (logged once per change of what is drawn)
+			static int kinds = -1;
+			int now = 0;
+			for (const auto& fx : _replayFx) now |= 1 << fx.type;
+			if (now != kinds && !_replayFx.empty())
+				log::Info("replay: drawing {} effect(s) (kinds {:#x}: 1 smoke, 2 explosion, 8 flame, 64 glow) at {:.2f} s, first at {:.2f} {:.2f} {:.2f}", _replayFx.size(), now, st.time,
+					_replayFx[0].pos[0], _replayFx[0].pos[1], _replayFx[0].pos[2]);
+			kinds = now;
+			(void)hadFx;
+		}
+		// frozen time: the replay holds too (the game does not draw new poses), and goes on when time runs again
+		if (TimeFrozen() && !st.paused) hookshot::WorldReplayPause(true), _replayFrozePaused = true;
+		else if (!TimeFrozen() && _replayFrozePaused) hookshot::WorldReplayPause(false), _replayFrozePaused = false;
+		const auto now = hookshot::WorldReplayStatus();
+		rec::TakeAudioSet(now.time, !now.paused && std::abs(now.speed - 1.0F) < 0.01F);
+		_replayLastT = now.time;
+		UpdateReplayStandIns();
+	}
+	// recorded characters and items with no live skeleton (a killed enemy, an arrow, a bomb): spawned from the Studio
+	// catalog by their pack, out of the Studio list, only while their recorded copy is there (from 1.2 s before it starts:
+	// spawning takes about a second, ESTIMATE) and removed after; the replay matches them to their tracks like any live
+	// skeleton. Checked every 0.3 s. The clock waits at the start for the first ones.
+	void Photomode::UpdateReplayStandIns()
+	{
+		if (!_replayFollow.empty() && _cameraOn) {  // test: the camera follows a recorded character
+			std::array<float, 3> g{};
+			PmCameraPose cp{};
+			if (hookshot::WorldReplayTrackPlace(_replayFollow, g) && _adapter.GetCamera(cp)) {
+				const double d = _replayFollowDist, h = 0.45 * d, a = _replayFollowSide * 0.0174533;
+				cp.position[0] = static_cast<float>(g[0] - std::sin(a) * d), cp.position[1] = static_cast<float>(g[2] - std::cos(a) * d), cp.position[2] = static_cast<float>(g[1] + 0.6 + h);
+				cp.yaw = static_cast<float>(90.0 - _replayFollowSide), cp.pitch = static_cast<float>(-std::atan2(h, d) * 57.29578), cp.roll = 0;
+				_adapter.SetCamera(cp);
+			}
+		}
+		if (_replayRestartAt > 0 && NowSeconds() >= _replayRestartAt) {
+			_replayRestartAt = 0;
+			hookshot::WorldReplayPause(false);
+		}
+		if (NowSeconds() < _replayStandInAt || !_cameraOn || !hookshot::CanBuildScene()) return;
+		if (!hookshot::WorldReplayScanned()) return;  // (today's skeletons not known yet)
+		_replayStandInAt = NowSeconds() + 0.3;
+		const auto& assets = hookshot::SceneAssets();
+		auto        want = hookshot::WorldReplayStandIns(1.2);
+		// a swarm's children (EnvironmentalAnimal_Bird_Swarm_Ground_Child0 .. 9) come from one actor, the swarm: it stands in once for
+		// all of them, and its own children are then drawn as the recorded ones (they bind by model name)
+		{
+			std::vector<hookshot::WorldReplayStandIn> merged;
+			for (auto& s : want) {
+				const auto k = s.model.rfind("_Child");
+				const bool child = k != std::string::npos && k + 6 < s.model.size() && std::all_of(s.model.begin() + static_cast<std::ptrdiff_t>(k + 6), s.model.end(), [](char c) { return c >= '0' && c <= '9'; });
+				if (!child) { merged.push_back(std::move(s)); continue; }
+				const auto swarm = s.model.substr(0, k);
+				auto it = std::find_if(merged.begin(), merged.end(), [&swarm](const hookshot::WorldReplayStandIn& m) { return m.pack == swarm && m.model == swarm; });
+				if (it == merged.end()) { merged.push_back({ swarm, swarm, std::min(1, std::max(0, s.count)), s.position, s.present }); continue; }
+				if (s.count > 0 && it->count <= 0) it->count = 1, it->position = s.position;
+				it->present += s.present;
+			}
+			// (the swarm's own children count as live once it is in: it stays while any recorded child is there)
+			for (auto& m : merged)
+				if (m.count <= 0 && m.present > 0)
+					for (std::size_t i = 0; i < assets.size(); ++i)
+						if (assets[i].pack == m.pack && std::ranges::any_of(_replayStandIns, [i](const hookshot::SceneActor& a) { return a.asset == static_cast<int>(i); })) { m.count = 1; break; }
+			want = std::move(merged);
+		}
+		std::string missing, which;
+		int         added = 0, removed = 0;
+		for (const auto& s : want) {
+			int asset = -1;
+			for (std::size_t i = 0; i < assets.size() && asset < 0; ++i)
+				if (assets[i].pack == s.pack) asset = static_cast<int>(i);
+			for (std::size_t i = 0; i < assets.size() && asset < 0; ++i)
+				if (assets[i].pack == s.model) asset = static_cast<int>(i);
+			if (asset < 0) {
+				if (s.count > 0 && _replayMissing.insert(s.pack).second) missing += " " + s.pack;
+				continue;
+			}
+			int have = 0;
+			for (const auto& a : _replayStandIns) have += a.asset == asset;
+			int wantN = std::max(0, s.count);  // (s.count is the recorded copies there now minus the live ones; ours are not counted live)
+			// (a rupee or heart stand-in is a real pickup: never spawned where the live Link stands, or he would collect it and the save
+			// would change. ESTIMATE: 1.2 m covers the pickup reach)
+			if (wantN > have && _replayLootBlocked.contains(s.pack)) wantN = have;
+			if (wantN > have && (s.pack.starts_with("Obj_Rupee") || s.pack.starts_with("Obj_Heart"))) {
+				std::array<float, 3> link{};
+				if (hookshot::PlayerPosition(link)) {
+					const float dx = link[0] - s.position[0], dy = link[1] - s.position[1], dz = link[2] - s.position[2];
+					if (dx * dx + dy * dy + dz * dz < 1.2F * 1.2F) {
+						if (_replayMissing.insert("near Link: " + s.pack).second) log::Info("replay: {} not spawned: it would appear where the live Link stands (he would pick it up)", s.pack);
+						wantN = have;
+					}
+				}
+			}
+			if (have != std::min(wantN, static_cast<int>(hookshot::kMaxSceneActors))) which += std::format(" {} {}->{}", s.pack, have, wantN);
+			for (; have > wantN; --have, ++removed)
+				for (auto it = _replayStandIns.rbegin(); it != _replayStandIns.rend(); ++it)
+					if (it->asset == asset) { _replayStandIns.erase(std::next(it).base()); break; }
+			for (; have < wantN && _sceneActors.size() + _replayStandIns.size() < hookshot::kMaxSceneActors; ++have, ++added) {
+				hookshot::SceneActor a;
+				a.id = _nextSceneActor++;
+				a.asset = asset;
+				a.position = s.position;
+				// (a thrown thing (bomb, bombchu, arrow) is spawned high above its place: until the replay drives it (up to about a second)
+				// its own physics dropped it in view at Link's hands, then it jumped into them, the user 2026-12-06. 150 m: ESTIMATE, out of sight)
+				if (s.model.starts_with("Obj_Bomb") || s.model.find("Arrow") != std::string::npos) a.position[2] += 150.0F;
+				a.idleAnim = true;
+				a.replayStandIn = true;
+				_replayStandIns.push_back(a);
+			}
+		}
+		// (a loot stand-in falls and bounces with its own physics: if it ends up within the live Link's reach it is taken away at once
+		// and not spawned again until the take starts over, so he never collects it. Lab wr123: the rupee spawned 1.2 m+ away)
+		{
+			std::array<float, 3> link{};
+			if (hookshot::PlayerPosition(link))
+				for (auto it = _replayStandIns.begin(); it != _replayStandIns.end();) {
+					const auto& pack = assets[static_cast<std::size_t>(it->asset)].pack;
+					std::array<float, 3> p{};
+					if ((pack.starts_with("Obj_Rupee") || pack.starts_with("Obj_Heart")) && hookshot::SceneActorPosition(it->id, p)) {
+						const float dx = link[0] - p[0], dy = link[1] - p[1], dz = link[2] - p[2];
+						if (_replayMissing.insert(std::format("loot dist {}", it->id)).second)
+							log::Info("replay: {} stand-in {:.2f} m from the live Link", pack, std::sqrt(dx * dx + dy * dy + dz * dz));
+						if (dx * dx + dy * dy + dz * dz < 1.2F * 1.2F) {
+							log::Info("replay: {} stand-in taken away: it came within the live Link's reach", pack);
+							_replayLootBlocked.insert(pack);
+							it = _replayStandIns.erase(it), ++removed;
+							continue;
+						}
+					}
+					++it;
+				}
+		}
+		if (added || removed) hookshot::WorldReplayRescan();
+		if (added && _replayStandInFirst) {  // (the first ones: the take waits at its start until they are in the world)
+			hookshot::WorldReplayPause(true);
+			_replayRestartAt = NowSeconds() + 1.2;
+		}
+		_replayStandInFirst = false;
+		if (added || removed || !missing.empty())
+			log::Info("replay: {} stand-ins added, {} removed at {:.2f} s:{}{}", added, removed, hookshot::WorldReplayStatus().time, which, missing.empty() ? std::string() : " (not in the catalog:" + missing + ")");
+	}
+
+	void Photomode::UpdateRecording()
+	{
+		if (!_rec) {
+			if (_renderer) _renderer->SetRecorder(nullptr);
+			return;
+		}
+		if (!_rec->Finished()) {
+			if (_renderer) _renderer->SetRecorder(_rec.get());
+			if (const auto st = _rec->GetStats(); !st.error.empty()) _rec->Stop();
+			return;
+		}
+		if (_renderer) _renderer->SetRecorder(nullptr);
+		const auto st = _rec->GetStats();
+		const auto file = _rec->Path();
+		_rec.reset();
+		std::error_code ec;
+		const auto      bytes = std::filesystem::file_size(file, ec);
+		log::Info("record: {} '{}': {}x{}, {} of {} frames ({} left out), {:.2f} s, {:.1f} MB, encoder '{}' ({}), convert {:.2f} ms avg {:.2f} max, encode call {:.2f} ms avg {:.2f} max, sound {} ({} samples, {} above the noise floor, peak {:.5f}){}",
+			st.error.empty() ? "saved" : "ENDED EARLY", Narrow(file.wstring()), st.w, st.h, st.frames, st.wanted, st.wanted - std::min(st.wanted, st.frames), st.seconds,
+			ec ? 0.0 : static_cast<double>(bytes) / 1e6, st.encoder, st.hardware ? "hardware" : "software", st.convertMsAvg, st.convertMsMax, st.writeMsAvg, st.writeMsMax,
+			st.audio ? "on" : "off", st.audioFrames, st.audioLoud, st.audioPeak, st.error.empty() ? std::string() : " | " + st.error);
+		if (!st.error.empty()) Notify("Video recording ended early: " + st.error, true);
+		else if (!st.frames) Notify("Video recording saved no frames", true);
+		else Notify(std::format("Saved {} ({:.1f} s{}) in {}", Narrow(file.filename().wstring()), st.seconds,
+				st.wanted > st.frames ? std::format(", {} frames left out", st.wanted - st.frames) : std::string(), Narrow(file.parent_path().wstring())));
+	}
+
 	void Photomode::UpdateCameraPath()
 	{
+		TimelineKeys();
+		if (_tlPlaying) {
+			UpdateTimeline();
+			return;
+		}
 		if (!_camPathPlaying) return;
 		if (!_cameraOn || (_camPathActive.empty() && _zoomPathActive.empty() && _focusPathActive.empty())) {
 			StopCameraPath(false);
@@ -2325,6 +2894,8 @@ namespace pm
 		LARGE_INTEGER nowQpc{}, freqQpc{};
 		QueryPerformanceCounter(&nowQpc);
 		QueryPerformanceFrequency(&freqQpc);
+		// a recorded move starts when the encoder is ready (about half a second), so the file holds the whole move
+		if (_recFromPath && _rec && !_rec->Ready() && !_rec->Finished() && GetTickCount64() - _recArmMs < 3000) _camPathStartQpc = nowQpc.QuadPart;
 		const double elapsed = freqQpc.QuadPart > 0 ? static_cast<double>(nowQpc.QuadPart - _camPathStartQpc) / static_cast<double>(freqQpc.QuadPart) : 0.0;
 		const double delay = std::max(0.0, static_cast<double>(_camPathDelay));
 		// (Per Segment: the legs taken when the path started, so the total and the legs always agree)
@@ -2434,6 +3005,904 @@ namespace pm
 		}
 
 		if (finished) StopCameraPath(false);
+	}
+
+	// ---- Replay timeline ----------------------------------------------------------------------------------------------------
+	// Works like Minecraft's Flashback replay editor (the user 2026-12-06): camera tracks with keys, and a key on a camera track
+	// cuts to that camera; Zoom and Focus are tracks of their own; the gameplay take (or the live world) runs underneath.
+	bool Photomode::TimelineShown() const
+	{
+		return _cameraOn && _panelOpen && !_clean && ActiveTabName() == "Replay";
+	}
+
+	// The strip's length: 10 s, or 3 s past the last key (room to add the next one), or the take, or the Out point. Held while a key
+	// is dragged, so the scale does not move under the pointer.
+	double Photomode::TlLength() const
+	{
+		if (_tlDrag == 2 && _tlLenHold > 0) return _tlLenHold;
+		double len = 10.0;
+		for (const auto& c : _tl.cams)
+			if (!c.keys.empty()) len = std::max(len, c.keys.back().t + 3.0);
+		for (const auto* lanes : { &_tl.zooms, &_tl.focuses })
+			for (const auto& l : *lanes)
+				if (!l.keys.empty()) len = std::max(len, l.keys.back().t + 3.0);
+		if (_tl.outT > 0) len = std::max(len, _tl.outT);
+		if (_tlUseTake) {
+			const auto st = hookshot::WorldReplayStatus();
+			if (st.loaded && st.duration > 0) len = std::max(len, st.duration);
+		}
+		return len;
+	}
+
+	double Photomode::TlRangeStart() const { return _tl.inT >= 0 ? _tl.inT : 0.0; }
+	double Photomode::TlRangeEnd() const
+	{
+		if (_tl.outT > TlRangeStart() + 0.05) return _tl.outT;
+		// no Out point: the last key (or the take's end), so Play stops where the shot ends
+		double end = 0;
+		for (const auto& c : _tl.cams)
+			if (c.on && !c.keys.empty()) end = std::max(end, c.keys.back().t);
+		for (const auto* lanes : { &_tl.zooms, &_tl.focuses })
+			for (const auto& l : *lanes)
+				if (l.on && !l.keys.empty()) end = std::max(end, l.keys.back().t);
+		if (_tlUseTake) {
+			const auto st = hookshot::WorldReplayStatus();
+			if (st.loaded && st.duration > 0) end = std::max(end, st.duration);
+		}
+		return end > TlRangeStart() + 0.05 ? end : TlLength();
+	}
+
+	void Photomode::TlSnap()
+	{
+		_tlUndo.push_back(_tl);
+		if (_tlUndo.size() > 50) _tlUndo.erase(_tlUndo.begin());
+		_tlRedo.clear();
+	}
+
+	void Photomode::TlSetRange(bool out, bool clear)
+	{
+		TlSnap();
+		double& v = out ? _tl.outT : _tl.inT;
+		if (clear) { v = -1; Notify(out ? "Out point cleared" : "In point cleared"); return; }
+		v = _tlHead;
+		if (_tl.inT >= 0 && _tl.outT >= 0 && _tl.outT < _tl.inT + 0.05) (out ? _tl.inT : _tl.outT) = -1;
+		Notify(std::format("{} point at {:.1f} s", out ? "Out" : "In", v));
+	}
+
+	// a key's own moment: the playhead and every row go there (double-click, << / >>, the key menu's Go To)
+	void Photomode::TlGoToKey(int track, int key)
+	{
+		if (_tlPlaying) TlStop(false);
+		if (auto* vk = TlValueTrack(track)) {
+			if (key < 0 || key >= static_cast<int>(vk->size())) return;
+			const auto k = (*vk)[static_cast<std::size_t>(key)];
+			TlApplyAt(k.t);
+			// that key's own value, even where another Zoom / Focus row is the one used there
+			if (TlIsZoom(track)) _cs.focalMm = std::clamp(k.v, 14.0, 600.0), ApplyFov();
+			else if (k.v > 0) {
+				_afMode = true;
+				_afLockM = static_cast<float>(k.v);
+				if (PmCameraPose cp{}; _adapter.GetCamera(cp)) _afLockPose = cp;
+				_afLockU = _cs.focusU, _afLockV = _cs.focusV;
+			}
+			Notify(TlIsZoom(track) ? std::format("Zoom key: {:.0f} mm at {:.1f} s", k.v, k.t) : std::format("Focus key: {:.2f} m at {:.1f} s", k.v, k.t));
+			return;
+		}
+		if (track < 0 || track >= static_cast<int>(_tl.cams.size())) return;
+		const auto& keys = _tl.cams[static_cast<std::size_t>(track)].keys;
+		if (key < 0 || key >= static_cast<int>(keys.size())) return;
+		TlApplyAt(keys[static_cast<std::size_t>(key)].t);
+		// as THAT camera, even where another one is the one shown
+		StopLiveDof();
+		if (!_adapter.IsFreeCamera()) _adapter.SetFreeCamera(true);
+		_adapter.SetCamera(keys[static_cast<std::size_t>(key)].pose);
+	}
+
+	// Export Video: a recorded run from In to Out (or the whole shot), stopped at its end, menus hidden in the file
+	void Photomode::TlExport()
+	{
+		if (_tlPlaying) TlStop(false);
+		_tlHead = TlRangeStart();
+		const bool recWas = _camPathRecord;
+		_tlEndWas = _tlEnd;
+		_tlEnd = 0;
+		_camPathRecord = true;
+		_tlExporting = true;
+		TlPlay();
+		_camPathRecord = recWas;
+		if (!_tlPlaying) _tlExporting = false, _tlEnd = _tlEndWas;
+	}
+
+	Photomode::TlValueLane* Photomode::TlLane(int track)
+	{
+		auto& lanes = TlIsZoom(track) ? _tl.zooms : _tl.focuses;
+		const int i = TlIsZoom(track) ? track - kTlZoom : TlIsFocus(track) ? track - kTlFocus : -1;
+		return i >= 0 && i < static_cast<int>(lanes.size()) ? &lanes[static_cast<std::size_t>(i)] : nullptr;
+	}
+	std::vector<Photomode::TlValueKey>* Photomode::TlValueTrack(int track)
+	{
+		auto* l = TlLane(track);
+		return l ? &l->keys : nullptr;
+	}
+	int Photomode::TlAddLane(bool focus)
+	{
+		auto& lanes = focus ? _tl.focuses : _tl.zooms;
+		lanes.emplace_back();
+		return (focus ? kTlFocus : kTlZoom) + static_cast<int>(lanes.size()) - 1;
+	}
+
+	// a key of the camera / zoom / focus rows between from and to (playback): from then on those keys drive it
+	void Photomode::TlArm(double from, double to, bool inclusiveFrom)
+	{
+		const double a = std::min(from, to), b = std::max(from, to);
+		const auto hit = [&](double t) { return (inclusiveFrom ? t >= a - 1.0 / 60.0 : t > a) && t <= b + 1e-6; };
+		if (!_tlArmCam)
+			for (const auto& c : _tl.cams)
+				if (c.on) for (const auto& k : c.keys) if (hit(k.t)) _tlArmCam = true;
+		for (const bool focus : { false, true }) {
+			bool& arm = focus ? _tlArmFocus : _tlArmZoom;
+			if (arm) continue;
+			for (const auto& l : focus ? _tl.focuses : _tl.zooms)
+				if (l.on) for (const auto& k : l.keys) if (hit(k.t)) arm = true;
+		}
+	}
+
+	// The camera shown at t: the one with the latest key at or before t (a key on another camera = a cut to it). Same time: the
+	// camera that goes on after t wins (it is where the move continues), else the higher one. Before the first key: the camera
+	// that has it. -1: no keys at all.
+	int Photomode::TlLiveCam(double t) const
+	{
+		int    best = -1;
+		double bt = -1e18;
+		bool   bNext = false;
+		int    first = -1;
+		double ft = 1e18;
+		for (int ci = 0; ci < static_cast<int>(_tl.cams.size()); ++ci) {
+			const auto& keys = _tl.cams[static_cast<std::size_t>(ci)].keys;
+			if (keys.empty() || !_tl.cams[static_cast<std::size_t>(ci)].on) continue;
+			if (keys.front().t < ft) ft = keys.front().t, first = ci;
+			double last = -1e18;
+			bool   next = false;
+			for (const auto& k : keys) {
+				if (k.t <= t + 1e-6) last = k.t;
+				else next = true;
+			}
+			if (last < -1e17) continue;
+			if (last > bt + 1e-6 || (std::abs(last - bt) <= 1e-6 && (next || !bNext))) best = ci, bt = last, bNext = next;
+		}
+		return best >= 0 ? best : first;
+	}
+
+	namespace
+	{
+		// the position of t between two keys, eased: Smooth eases in at the track's first key and out at its last (a move through
+		// middle keys does not stop there), Linear is constant speed
+		// ease of a key (the move from it to the next): 0 Smooth, 1 Linear, 2 Hold, 3 Ease In, 4 Ease Out, 5 Slow Smooth
+		double TlEaseF(double f, int ease, bool first, bool last)
+		{
+			if (ease == 3) return f * f;
+			if (ease == 4) return 1.0 - (1.0 - f) * (1.0 - f);
+			if (ease == 5) return f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+			if (ease != 0) return f;
+			if (first && last) return f * f * (3.0 - 2.0 * f);
+			if (first) return f * f * (2.0 - f);
+			if (last) return 1.0 - (1.0 - f) * (1.0 - f) * (1.0 + f);
+			return f;
+		}
+		double TlCatmull(double f, double v0, double v1, double v2, double v3)
+		{
+			const double f2 = f * f, f3 = f2 * f;
+			return 0.5 * ((2.0 * v1) + (-v0 + v2) * f + (2.0 * v0 - 5.0 * v1 + 4.0 * v2 - v3) * f2 + (-v0 + 3.0 * v1 - 3.0 * v2 + v3) * f3);
+		}
+		// a Zoom / Focus track at t, interpolated in the space `to` maps into (log focal length, dioptres)
+		template <class Keys, class To, class From>
+		double TlValueAt(const Keys& keys, double t, To to, From from)
+		{
+			const int n = static_cast<int>(keys.size());
+			if (n == 1 || t <= keys.front().t) return keys.front().v;
+			if (t >= keys.back().t) return keys.back().v;
+			int k = 0;
+			while (k + 1 < n && keys[static_cast<std::size_t>(k + 1)].t <= t) ++k;
+			const auto& a = keys[static_cast<std::size_t>(k)];
+			const auto& b = keys[static_cast<std::size_t>(k + 1)];
+			if (a.ease == 2) return a.v;
+			const bool first = k == 0 || keys[static_cast<std::size_t>(k - 1)].ease == 2, last = k + 2 >= n || b.ease == 2;
+			const double f = TlEaseF(std::clamp((t - a.t) / std::max(1e-6, b.t - a.t), 0.0, 1.0), a.ease, first, last);
+			const auto& p0 = !first ? keys[static_cast<std::size_t>(k - 1)] : a;
+			const auto& p3 = !last ? keys[static_cast<std::size_t>(k + 2)] : b;
+			if (a.ease == 1) return from(to(a.v) + (to(b.v) - to(a.v)) * f);
+			return from(TlCatmull(f, to(p0.v), to(a.v), to(b.v), to(p3.v)));
+		}
+	}
+
+	// The Focus row's mode at t: the latest key at or before t on the row in use. Point keys followed by another Point key move the
+	// + mark between them (eased like the other keys); Link / Target keys hold until the next key.
+	bool Photomode::TlFocusAt(double t, TlFocusNow& out) const
+	{
+		out = {};
+		const TlValueLane* best = nullptr;
+		double bt = -1e18;
+		for (const auto& l : _tl.focuses) {
+			if (!l.on) continue;
+			for (const auto& k : l.keys)
+				if (k.t <= t + 1e-6 && k.t >= bt) bt = k.t, best = &l;
+		}
+		if (!best) return false;
+		const auto& keys = best->keys;
+		int i = -1;
+		for (int k = 0; k < static_cast<int>(keys.size()); ++k) if (keys[static_cast<std::size_t>(k)].t <= t + 1e-6) i = k;
+		if (i < 0) return false;
+		const auto& a = keys[static_cast<std::size_t>(i)];
+		if (a.mode < 0) return false;
+		out.active = true;
+		out.mode = a.mode;
+		out.u = a.u, out.v = a.v2;
+		if (a.mode == 3) out.target = a.target, out.hasTarget = true;
+		if (a.mode == 0 && i + 1 < static_cast<int>(keys.size()) && a.ease != 2) {
+			const auto& b = keys[static_cast<std::size_t>(i + 1)];
+			if (b.mode == 0) {
+				const double f = TlEaseF(std::clamp((t - a.t) / std::max(1e-6, b.t - a.t), 0.0, 1.0), a.ease, true, true);
+				out.u = static_cast<float>(a.u + (b.u - a.u) * f);
+				out.v = static_cast<float>(a.v2 + (b.v2 - a.v2) * f);
+			}
+		}
+		return true;
+	}
+
+	// The camera at t (Catmull-Rom through the shown camera's keys, yaw / roll the short way round), and the Zoom / Focus tracks
+	// (focal length in log space, focus in dioptres). focalMm / focusM stay 0 where their track is empty.
+	bool Photomode::TlEval(double t, PmCameraPose& pose, double& focalMm, double& focusM) const
+	{
+		// a Zoom / Focus row: the one (eye on) with the latest key at or before t; none before the first key (0)
+		const auto lane = [t](const std::vector<TlValueLane>& lanes) -> const TlValueLane* {
+			const TlValueLane* best = nullptr;
+			double bt = -1e18;
+			for (const auto& l : lanes) {
+				if (!l.on) continue;
+				for (const auto& k : l.keys)
+					if (k.t <= t + 1e-6 && k.t >= bt) bt = k.t, best = &l;
+			}
+			return best;
+		};
+		const auto* zl = lane(_tl.zooms);
+		const auto* fl = lane(_tl.focuses);
+		focalMm = !zl ? 0.0 : std::clamp(TlValueAt(zl->keys, t, [](double v) { return std::log(std::clamp(v, 14.0, 600.0)); }, [](double v) { return std::exp(v); }), 14.0, 600.0);
+		focusM = 0.0;
+		if (fl) {
+			const TlValueKey* at = nullptr;
+			for (const auto& k : fl->keys) if (k.t <= t + 1e-6) at = &k;
+			std::vector<TlValueKey> dist;  // (fixed-distance keys of older saves; the focus modes are TlFocusAt's)
+			for (const auto& k : fl->keys) if (k.mode < 0 && k.v > 0) dist.push_back(k);
+			if (at && at->mode < 0 && !dist.empty())
+				focusM = std::clamp(TlValueAt(dist, t, [](double v) { return 1.0 / std::clamp(v, 0.15, 250.0); }, [](double v) { return 1.0 / std::max(v, 1.0 / 250.0); }), 0.15, 250.0);
+		}
+		const int cam = TlLiveCam(t);
+		if (cam < 0) return false;
+		const auto& keys = _tl.cams[static_cast<std::size_t>(cam)].keys;
+		const int n = static_cast<int>(keys.size());
+		if (n == 1 || t <= keys.front().t) { pose = keys.front().pose; return true; }
+		if (t >= keys.back().t) { pose = keys.back().pose; return true; }
+		int k = 0;
+		while (k + 1 < n && keys[static_cast<std::size_t>(k + 1)].t <= t) ++k;
+		const auto& a = keys[static_cast<std::size_t>(k)];
+		const auto& b = keys[static_cast<std::size_t>(k + 1)];
+		if (a.ease == 2) { pose = a.pose; return true; }
+		const bool first = k == 0 || keys[static_cast<std::size_t>(k - 1)].ease == 2, last = k + 2 >= n || b.ease == 2;
+		const double f = TlEaseF(std::clamp((t - a.t) / std::max(1e-6, b.t - a.t), 0.0, 1.0), a.ease, first, last);
+		const auto& p0 = !first ? keys[static_cast<std::size_t>(k - 1)] : a;
+		const auto& p3 = !last ? keys[static_cast<std::size_t>(k + 2)] : b;
+		const bool linear = a.ease == 1;
+		const auto cr = [&](double v0, double v1, double v2, double v3) { return linear ? v1 + (v2 - v1) * f : TlCatmull(f, v0, v1, v2, v3); };
+		const auto unwrap = [](double from, double to) { return from + std::remainder(to - from, 360.0); };
+		pose = a.pose;
+		for (int i = 0; i < 3; ++i) pose.position[i] = static_cast<float>(cr(p0.pose.position[i], a.pose.position[i], b.pose.position[i], p3.pose.position[i]));
+		const double y1 = a.pose.yaw, y0 = unwrap(y1, p0.pose.yaw), y2 = unwrap(y1, b.pose.yaw), y3 = unwrap(y2, p3.pose.yaw);
+		pose.yaw = static_cast<float>(std::remainder(cr(y0, y1, y2, y3), 360.0));
+		const double r1 = a.pose.roll, r0 = unwrap(r1, p0.pose.roll), r2 = unwrap(r1, b.pose.roll), r3 = unwrap(r2, p3.pose.roll);
+		pose.roll = static_cast<float>(cr(r0, r1, r2, r3));
+		pose.pitch = static_cast<float>(std::clamp(cr(p0.pose.pitch, a.pose.pitch, b.pose.pitch, p3.pose.pitch), -89.9, 89.9));
+		return true;
+	}
+
+	// The playhead was moved by hand (or a key clicked): the camera, zoom, focus and the take show that moment.
+	void Photomode::TlApplyAt(double t, bool a_moveCamera)
+	{
+		_tlHead = std::clamp(t, 0.0, TlLength());
+		if (!_cameraOn) return;
+		PmCameraPose pose{};
+		double focal = 0, focus = 0;
+		const bool cam = a_moveCamera && TlEval(_tlHead, pose, focal, focus);
+		if (!a_moveCamera) focal = focus = 0;
+		if (cam) {
+			StopLiveDof();
+			if (!_adapter.IsFreeCamera()) _adapter.SetFreeCamera(true);
+			_adapter.SetCamera(pose);
+		}
+		if (focal > 0 && std::abs(focal - _cs.focalMm) > 1e-3) _cs.focalMm = focal, ApplyFov();
+		if (TlFocusNow fn; a_moveCamera && TlFocusAt(_tlHead, fn)) {
+			_focusTrackMode = fn.mode;
+			if (fn.mode == 3) _focusTarget = fn.target, _focusTargetValid = true;
+			if (fn.mode == 0) _cs.focusU = fn.u, _cs.focusV = fn.v, _afLockM = 0;
+		}
+		if (focus > 0 && _afMode) {  // (held as the locked autofocus distance while editing; playback overrides it every frame)
+			_afLockM = static_cast<float>(focus);
+			if (PmCameraPose cp{}; _adapter.GetCamera(cp)) _afLockPose = cp;
+			_afLockU = _cs.focusU, _afLockV = _cs.focusV;
+		}
+		if (_tlUseTake) {
+			if (hookshot::WorldReplayStatus().state == 0) StartReplay();
+			if (hookshot::WorldReplayStatus().state == 2) {
+				hookshot::WorldReplayPause(true);
+				hookshot::WorldReplaySeek(_tlHead);
+			}
+		}
+	}
+
+	void Photomode::TlSortKeys(int track)
+	{
+		const auto keep = [&](auto& keys) {
+			const double selT = track == _tlTrack && _tlKey >= 0 && _tlKey < static_cast<int>(keys.size()) ? keys[static_cast<std::size_t>(_tlKey)].t : -1;
+			std::stable_sort(keys.begin(), keys.end(), [](const auto& a, const auto& b) { return a.t < b.t; });
+			if (selT >= 0)
+				for (int i = 0; i < static_cast<int>(keys.size()); ++i)
+					if (keys[static_cast<std::size_t>(i)].t == selT) _tlKey = i;
+		};
+		if (auto* v = TlValueTrack(track)) keep(*v);
+		else if (track >= 0 && track < static_cast<int>(_tl.cams.size())) keep(_tl.cams[static_cast<std::size_t>(track)].keys);
+	}
+
+	// the focus distance as the camera has it now (metres; 0 = none measured yet)
+	double Photomode::TlCurrentFocusM()
+	{
+		double distM = 0.0;
+		if (_afMode) {
+			if (_afLockM > 0.0F) distM = _afLockM;
+			else {
+				PmCameraPose cp{};
+				const double upm = (_adapter.GetCamera(cp) && cp.unitsPerMeter > 0.0F) ? static_cast<double>(cp.unitsPerMeter) : 1.0;
+				if (const float u = AfDistance(); u > 0.0F) distM = u / upm;
+			}
+		} else {
+			const double m = cam::kFocusM[static_cast<std::size_t>(std::clamp(_cs.focus, 0, static_cast<int>(cam::kFocusM.size()) - 1))];
+			distM = m > 0.0 ? m : 200.0;
+		}
+		return distM > 0.05 ? std::clamp(distM, 0.15, 250.0) : 0.0;
+	}
+
+	// + Key on the selected row: a camera row keeps the camera as it is now, Zoom the focal length, Focus the focus distance
+	// (a key within 0.05 s of the playhead is replaced).
+	void Photomode::TlAddKey()
+	{
+		if (!_cameraOn) return;
+		TlSnap();
+		if ((TlIsZoom(_tlTrack) || TlIsFocus(_tlTrack)) && !TlLane(_tlTrack)) {  // (a Zoom / Focus row asked for before it exists)
+			const int made = TlAddLane(TlIsFocus(_tlTrack));
+			if (made < 0) return;
+			_tlTrack = made;
+		}
+		if (auto* vk = TlValueTrack(_tlTrack)) {
+			const bool zoom = TlIsZoom(_tlTrack);
+			TlValueKey k;
+			k.t = _tlHead;
+			k.v = zoom ? _cs.focalMm : TlCurrentFocusM();
+			if (zoom && !(k.v > 0)) return;
+			if (!zoom) {  // (the user 2026-12-07: Point = the + mark, keyed so it can move; Link; Target)
+				k.mode = _focusTrackMode == 3 && _focusTargetValid ? 3 : _focusTrackMode == 2 ? 2 : 0;
+				k.u = _cs.focusU, k.v2 = _cs.focusV;
+				if (k.mode == 3) k.target = _focusTarget;
+			}
+			for (int i = 0; i < static_cast<int>(vk->size()); ++i)
+				if (std::abs((*vk)[static_cast<std::size_t>(i)].t - k.t) < 0.05) {
+					k.ease = (*vk)[static_cast<std::size_t>(i)].ease;
+					(*vk)[static_cast<std::size_t>(i)] = k, _tlKey = i;
+					Notify(std::format("{} key at {:.1f} s replaced", zoom ? "Zoom" : "Focus", k.t));
+					return;
+				}
+			vk->push_back(k);
+			_tlKey = static_cast<int>(vk->size()) - 1;
+			TlSortKeys(_tlTrack);
+			Notify(zoom ? std::format("Zoom key {:.0f} mm at {:.1f} s", k.v, k.t) : std::format("Focus key ({}) at {:.1f} s", FocusModeLabel(k.mode, k.mode == 3 ? &k.target : nullptr), k.t));
+			return;
+		}
+		TlKey k;
+		if (!_adapter.GetCamera(k.pose)) { Notify("The camera's place is not known", true); return; }
+		k.t = _tlHead;
+		k.focalMm = _cs.focalMm;
+		_tlTrack = std::clamp(_tlTrack, 0, static_cast<int>(_tl.cams.size()) - 1);
+		_tlCam = _tlTrack;
+		auto& keys = _tl.cams[static_cast<std::size_t>(_tlTrack)].keys;
+		for (int i = 0; i < static_cast<int>(keys.size()); ++i)
+			if (std::abs(keys[static_cast<std::size_t>(i)].t - k.t) < 0.05) {
+				k.ease = keys[static_cast<std::size_t>(i)].ease;
+				keys[static_cast<std::size_t>(i)] = k, _tlKey = i;
+				Notify(std::format("Camera {} key at {:.1f} s replaced", _tlTrack + 1, k.t));
+				return;
+			}
+		keys.push_back(k);
+		_tlKey = static_cast<int>(keys.size()) - 1;
+		TlSortKeys(_tlTrack);
+		Notify(std::format("Camera {} key at {:.1f} s", _tlTrack + 1, k.t));
+	}
+
+	void Photomode::TlDeleteKey()
+	{
+		if (!TlSelEase()) return;
+		TlSnap();
+		if (auto* vk = TlValueTrack(_tlTrack)) {
+			if (_tlKey >= 0 && _tlKey < static_cast<int>(vk->size())) vk->erase(vk->begin() + _tlKey);
+			_tlKey = -1;
+			return;
+		}
+		if (_tlTrack < 0 || _tlTrack >= static_cast<int>(_tl.cams.size())) return;
+		auto& keys = _tl.cams[static_cast<std::size_t>(_tlTrack)].keys;
+		if (_tlKey < 0 || _tlKey >= static_cast<int>(keys.size())) return;
+		keys.erase(keys.begin() + _tlKey);
+		_tlKey = -1;
+	}
+
+	// + Camera: a new camera row, selected, with its first key = the camera as it is now at the playhead (= a cut to it there).
+	void Photomode::TlAddCamera()
+	{
+		TlSnap();
+		const auto undoSize = _tlUndo.size();
+		_tl.cams.emplace_back();
+		_tlTrack = _tlCam = static_cast<int>(_tl.cams.size()) - 1;
+		_tlKey = -1;
+		TlAddKey();
+		if (_tlUndo.size() > undoSize) _tlUndo.pop_back();  // (one undo step for the camera and its first key)
+	}
+
+	void Photomode::TlDeleteCamera(int cam)
+	{
+		if (cam < 0 || cam >= static_cast<int>(_tl.cams.size())) return;
+		TlSnap();
+		_tl.cams.erase(_tl.cams.begin() + cam);
+		if (_tl.cams.empty()) _tl.cams.emplace_back();
+		_tlTrack = _tlCam = std::clamp(cam - 1, 0, static_cast<int>(_tl.cams.size()) - 1);
+		_tlKey = -1;
+		Notify(std::format("Camera {} deleted", cam + 1));
+	}
+
+	void Photomode::TlRefreshFiles(bool force)
+	{
+		if (!force && GetTickCount64() < _tlFilesAt + 1000) return;
+		_tlFilesAt = GetTickCount64();
+		_tlFiles.clear();
+		std::error_code ec;
+		for (const auto& e : std::filesystem::directory_iterator(_dllDir / L"timelines", ec))
+			if (e.is_regular_file(ec) && e.path().extension() == L".pmtimeline") _tlFiles.push_back(e.path());
+		std::ranges::sort(_tlFiles, [](const auto& a, const auto& b) {
+			std::error_code e1, e2;
+			return std::filesystem::last_write_time(a, e1) > std::filesystem::last_write_time(b, e2);
+		});
+	}
+
+	// the timeline's keys, rows, range and which take it plays (by file name), as the Save State lines
+	void Photomode::TlSaveFile()
+	{
+		std::error_code ec;
+		const auto dir = _dllDir / L"timelines";
+		std::filesystem::create_directories(dir, ec);
+		std::wstring take = L"Live world";
+		const bool useTake = _tlUseTake && _replaySel >= 0 && static_cast<std::size_t>(_replaySel) < _replayTakes.size();
+		if (useTake) take = _replayTakes[static_cast<std::size_t>(_replaySel)].stem().wstring();
+		SYSTEMTIME t{};
+		GetLocalTime(&t);
+		auto f = dir / std::format(L"{} {:04}-{:02}-{:02} {:02}.{:02}.{:02}.pmtimeline", take, t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
+		std::ofstream out(f, std::ios::binary);
+		out << "photomode_timeline 1\n" << EncodeTimeline(_tl);
+		if (useTake) {
+			const auto u = _replayTakes[static_cast<std::size_t>(_replaySel)].filename().u8string();
+			out << "tl_take " << std::string(u.begin(), u.end()) << "\n";
+		}
+		out.close();
+		if (!out) { Notify("Could not save the timeline", true); return; }
+		const auto u = f.stem().u8string();
+		Notify("Timeline saved: " + std::string(u.begin(), u.end()));
+		log::Info("timeline: saved {}", f.string());
+		TlRefreshFiles(true);
+	}
+
+	void Photomode::TlLoadFile(const std::filesystem::path& f)
+	{
+		std::ifstream in(f, std::ios::binary);
+		std::vector<std::string> lines;
+		std::string take;
+		for (std::string line; std::getline(in, line);) {
+			if (!line.empty() && line.back() == '\r') line.pop_back();
+			if (line.starts_with("tl_take ")) take = line.substr(8);
+			else lines.push_back(line);
+		}
+		const auto tl = DecodeTimeline(lines);
+		if (!tl) { Notify("That timeline could not be read", true); return; }
+		if (_tlPlaying) TlStop(false);
+		TlSnap();
+		_tl = *tl, _tlHead = 0, _tlCam = _tlTrack = 0, _tlKey = -1;
+		bool found = take.empty();
+		if (!take.empty()) {
+			RefreshReplayTakes();
+			for (int i = 0; i < static_cast<int>(_replayTakes.size()); ++i) {
+				const auto u = _replayTakes[static_cast<std::size_t>(i)].filename().u8string();
+				if (std::string(u.begin(), u.end()) == take) {
+					if (hookshot::WorldReplayStatus().state == 2 && i != _replaySel) StopReplay(false);
+					_replaySel = i, _tlUseTake = true, found = true;
+				}
+			}
+		} else {
+			if (hookshot::WorldReplayStatus().state == 2) StopReplay(false);
+			_tlUseTake = false;
+		}
+		const auto u = f.stem().u8string();
+		Notify(found ? "Timeline loaded: " + std::string(u.begin(), u.end()) : std::format("Timeline loaded, but its take ({}) is gone: it plays on the live world", take), !found);
+		if (!found) _tlUseTake = false;
+		TlApplyAt(0, true);
+		log::Info("timeline: loaded {} (take '{}' {})", f.string(), take, found ? "found" : "missing");
+	}
+
+	void Photomode::TlDeleteFile(int index)
+	{
+		if (index < 0 || static_cast<std::size_t>(index) >= _tlFiles.size()) return;
+		std::error_code ec;
+		std::filesystem::remove(_tlFiles[static_cast<std::size_t>(index)], ec);
+		Notify(ec ? std::string("That timeline could not be deleted") : std::string("Timeline deleted"), static_cast<bool>(ec));
+		TlRefreshFiles(true);
+	}
+
+	void Photomode::TlDeleteTake(int index)
+	{
+		if (index < 0 || static_cast<std::size_t>(index) >= _replayTakes.size()) return;
+		const auto f = _replayTakes[static_cast<std::size_t>(index)];
+		if (hookshot::WorldReplayStatus().state == 2) StopReplay(false);
+		hookshot::WorldReplayClose();  // (an open take is mapped: Windows refuses to delete it)
+		rec::TakeAudioOff();
+		_replayState = 0;
+		if (index == _replaySel) _tlUseTake = false;
+		std::error_code ec;
+		std::filesystem::remove(f, ec);
+		auto w = f;
+		for (const auto* ext : { L".wav", L".emits", L".map" }) w.replace_extension(ext), std::filesystem::remove(w, ec);
+		if (std::filesystem::exists(f, ec)) { log::Info("replay: take NOT deleted '{}' ({})", f.string(), ec.message()); Notify("That take could not be deleted", true); return; }
+		log::Info("replay: take deleted '{}'", f.string());
+		const auto u = f.stem().u8string();
+		Notify("Take deleted: " + std::string(u.begin(), u.end()));
+		RefreshReplayTakes();
+	}
+
+	int* Photomode::TlSelEase()
+	{
+		if (auto* vk = TlValueTrack(_tlTrack)) return _tlKey >= 0 && _tlKey < static_cast<int>(vk->size()) ? &(*vk)[static_cast<std::size_t>(_tlKey)].ease : nullptr;
+		if (_tlTrack < 0 || _tlTrack >= static_cast<int>(_tl.cams.size())) return nullptr;
+		auto& keys = _tl.cams[static_cast<std::size_t>(_tlTrack)].keys;
+		return _tlKey >= 0 && _tlKey < static_cast<int>(keys.size()) ? &keys[static_cast<std::size_t>(_tlKey)].ease : nullptr;
+	}
+
+	void Photomode::TlCutHere() {}  // (cuts are keys on another camera now)
+
+	void Photomode::TlPlay()
+	{
+		if (!_cameraOn || _tlPlaying) return;
+		bool anyKey = false;
+		for (const auto& c : _tl.cams) anyKey |= !c.keys.empty();
+		for (const auto* lanes : { &_tl.zooms, &_tl.focuses })
+			for (const auto& l : *lanes) anyKey |= !l.keys.empty();
+		if (!anyKey && !_tlUseTake) { Notify("Add a key first (+ KEY keeps the camera as it is now)", true); return; }
+		if (_camPathPlaying) StopCameraPath(false);
+		_durTyping.store(false, std::memory_order_relaxed);
+		_tlPop = 0;
+		StopLiveDof();
+		if (_tlHead < TlRangeStart() - 0.01 || _tlHead >= TlRangeEnd() - 0.05) _tlHead = TlRangeStart();
+		if (_tlUseTake) {
+			if (hookshot::WorldReplayStatus().state == 0 && !StartReplay()) return;
+			hookshot::WorldReplayLoop(false);  // (the timeline loops it, or holds its end)
+			hookshot::WorldReplaySeek(_tlHead);
+			hookshot::WorldReplayPause(false);
+		}
+		LARGE_INTEGER q{};
+		QueryPerformanceCounter(&q);
+		LARGE_INTEGER fq{};
+		QueryPerformanceFrequency(&fq);
+		_tlStartQpc = q.QuadPart + static_cast<std::int64_t>(_tlDelay * static_cast<double>(fq.QuadPart)), _tlStartHead = _tlHead, _tlEndAt = -1, _tlDir = 1;
+		_tlPlaying = true;
+		_camPathPlaying = true;  // (the camera-path guards: no photo key, fly keys held, focus override)
+		_camPathElapsed = 0;
+		_camPathWasClean = _clean;
+		_camPathHideUiWas = _camPathHideUi;
+		_recFromPath = _camPathRecord && StartRecording(L"replay");
+		if (_recFromPath) _camPathHideUi = true;
+		_camPathEscPrev = (GetAsyncKeyState(VK_ESCAPE) & 0x8000) != 0;
+		_camPathSpacePrev = (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
+		_camPathFocusM = 0;
+		if (_camPathHideUi) {
+			_clean = true;
+			if (_hwnd) PostMessageW(_hwnd, WM_SETCURSOR, reinterpret_cast<WPARAM>(_hwnd), MAKELPARAM(HTCLIENT, WM_MOUSEMOVE));
+		}
+		hookshot::SetFloorLimit(false, 0.0);
+		hookshot::SetCameraPathActive(true);
+		// the camera stays where it is until the playhead reaches a key (one right at the playhead counts: it is there now)
+		_tlArmCam = _tlArmZoom = _tlArmFocus = false;
+		TlArm(_tlHead, _tlHead, true);
+		_tlArmPrev = _tlHead;
+		PmCameraPose pose{};
+		double focal = 0, focus = 0;
+		if (TlEval(_tlHead, pose, focal, focus) && _tlArmCam) {
+			if (!_adapter.IsFreeCamera()) _adapter.SetFreeCamera(true);
+			_adapter.SetCamera(pose);
+		}
+		if (_tlArmZoom && focal > 0 && std::abs(focal - _cs.focalMm) > 1e-3) _cs.focalMm = focal, ApplyFov();
+		_camPathFocusM = _tlArmFocus ? static_cast<float>(focus) : 0.0F;
+		if (TlFocusNow fn; _tlArmFocus && TlFocusAt(_tlHead, fn)) _tlFocusOv = fn;
+		else _tlFocusOv = {};
+		if (!_adapter.IsFreeCamera()) _adapter.SetFreeCamera(true);
+		log::Info("timeline: playing from {:.2f} s (length {:.1f} s, {} cameras, {} zoom and {} focus rows, take {}, record {}; keys drive camera {} zoom {} focus {} from the start)",
+			_tlHead, TlLength(), _tl.cams.size(), _tl.zooms.size(), _tl.focuses.size(), _tlUseTake, _recFromPath, _tlArmCam, _tlArmZoom, _tlArmFocus);
+	}
+
+	void Photomode::TlStop(bool a_notify)
+	{
+		if (!_tlPlaying) return;
+		_replayFromPath = false;
+		_tlFocusOv = {};
+		StopCameraPath(false);  // (also ends _tlPlaying, an export run, and holds the take)
+		if (a_notify) Notify("Timeline paused");
+		log::Info("timeline: stopped at {:.2f} s", _tlHead);
+	}
+
+	// Space plays / pauses while the Replay tab is open (or the timeline plays with its menus hidden). While Space is held after
+	// that the fly keys stay held, so it does not fly the camera up as well (the user 2026-12-06).
+	void Photomode::TimelineKeys()
+	{
+		const bool down = GameHasFocus() && (GetAsyncKeyState(VK_SPACE) & 0x8000) != 0;
+		const bool edge = down && !_tlSpaceWas;
+		_tlSpaceWas = down;
+		// right mouse held (flying the camera) + Space = fly up as everywhere else; Space alone = play / pause (the user 2026-12-06)
+		const bool flying = (GetAsyncKeyState(VK_RBUTTON) & 0x8000) != 0;
+		const bool hiddenOnReplay = _cameraOn && _clean && _cleanPanelWas && ActiveTabName() == "Replay";  // (HIDE PHOTOMODE: Space still plays)
+		if (edge && !flying && (TimelineShown() || _tlPlaying || hiddenOnReplay) && !_durTyping.load(std::memory_order_relaxed) && !_takeNaming.load()) {
+			if (_tlPlaying) TlStop(false);
+			else TlPlay();
+			_tlSpaceHold = true;
+			_camPathSpacePrev = true;
+		}
+		if (_tlSpaceHold && !down) _tlSpaceHold = false;
+		// On the Replay tab the camera only moves while the right mouse button is held (the user 2026-12-06): WASD, Space, Shift ...
+		// are held otherwise, so Space can play / pause and the keys don't drift the camera while editing the timeline.
+		const bool lockTab = TimelineShown() && !flying;
+		// while it plays too: right mouse held = fly freely (the camera keys wait until it is let go; the user 2026-12-06: "let me
+		// move around while the video plays using the same method")
+		_tlFlying = flying && GameHasFocus() && _tlPlaying;
+		const bool want = (_camPathPlaying && !_tlFlying) || (_tlSpaceHold && !flying) || lockTab;
+		if (want != _tlFlyLock || (want && !hookshot::CameraPathActive())) {
+			if (want || _tlFlyLock) hookshot::SetCameraPathActive(want);
+			_tlFlyLock = want;
+		}
+	}
+
+	void Photomode::UpdateTimeline()
+	{
+		if (!_cameraOn) { TlStop(false); return; }
+		LARGE_INTEGER q{}, fq{};
+		QueryPerformanceCounter(&q);
+		QueryPerformanceFrequency(&fq);
+		// a recorded run starts when the encoder is ready (about half a second), so the file holds all of it; then the start delay
+		const bool arming = _recFromPath && _rec && !_rec->Ready() && !_rec->Finished() && GetTickCount64() - _recArmMs < 3000;
+		if (arming) _tlStartQpc = q.QuadPart + static_cast<std::int64_t>(_tlDelay * static_cast<double>(fq.QuadPart));
+		const double since = fq.QuadPart > 0 ? static_cast<double>(q.QuadPart - _tlStartQpc) / static_cast<double>(fq.QuadPart) : 0.0;
+		const bool waiting = arming || since < 0;
+		if (_tlUseTake) {
+			const auto st = hookshot::WorldReplayStatus();
+			if (waiting && !st.paused) hookshot::WorldReplayPause(true);
+			else if (!waiting && st.paused && _tlEndAt < 0) hookshot::WorldReplayPause(false);
+		}
+		const double len = TlRangeEnd(), start = TlRangeStart();  // (In / Out, or the whole shot)
+		const bool bounce = _tlEnd == 2 && !_tlUseTake;
+		double head = _tlStartHead + std::max(0.0, since) * (bounce ? _tlDir : 1);
+		// the take is the clock while it runs (it waits for its stand-ins at the start, and its speed applies)
+		if (_tlUseTake && !waiting) {
+			const auto st = hookshot::WorldReplayStatus();
+			if (st.state == 2 && !st.paused && st.time < st.duration - 0.05) {
+				head = st.time;
+				_tlStartQpc = q.QuadPart, _tlStartHead = head;
+			}
+		}
+		if (bounce && (head >= len || head <= start) && since > 0) {
+			head = head >= len ? len : start;
+			_tlDir = head >= len ? -1 : 1;
+			_tlStartQpc = q.QuadPart, _tlStartHead = head;
+		} else if (head >= len) {
+			if (_tlEnd != 0) {
+				head = start;
+				_tlStartQpc = q.QuadPart, _tlStartHead = start;
+				if (_tlUseTake) hookshot::WorldReplaySeek(start), hookshot::WorldReplayPause(false);
+			} else {
+				head = len;
+				if (_tlEndAt < 0) _tlEndAt = NowSeconds();
+			}
+		}
+		_tlHead = head;
+		_camPathElapsed = head;
+		// a jump back (loop) is not a pass over the keys in between
+		if (std::abs(head - _tlArmPrev) < 1.0 || (bounce && head < _tlArmPrev)) TlArm(_tlArmPrev, head, false);
+		else if (head < _tlArmPrev) TlArm(head, head, true);
+		_tlArmPrev = head;
+		PmCameraPose pose{};
+		double focal = 0, focus = 0;
+		if (TlEval(head, pose, focal, focus) && !_tlFlying && _tlArmCam) _adapter.SetCamera(pose);
+		if (_tlArmZoom && focal > 0 && std::abs(focal - _cs.focalMm) > 1e-3) _cs.focalMm = focal, ApplyFov();
+		_camPathFocusM = _tlArmFocus ? static_cast<float>(focus) : 0.0F;
+		if (TlFocusNow fn; _tlArmFocus && TlFocusAt(head, fn)) _tlFocusOv = fn;
+		else _tlFocusOv = {};
+		if (_tlEndAt >= 0 && NowSeconds() - _tlEndAt >= (_camPathHideUi ? 0.25 : 0.0)) {
+			TlStop(false);
+			Notify("Timeline played to its end");
+		}
+	}
+
+	void Photomode::TimelineCommand(const std::string& a)
+	{
+		std::istringstream ss(a);
+		std::string sub;
+		double v1 = -1, v2 = -1;
+		ss >> sub >> v1 >> v2;
+		if (sub == "key") TlAddKey();
+		else if (sub == "del") TlDeleteKey();
+		else if (sub == "cam") TlAddCamera();
+		else if (sub == "delcam") TlDeleteCamera(static_cast<int>(v1));
+		else if (sub == "play") TlPlay();
+		else if (sub == "stop") TlStop(true);
+		else if (sub == "head") TlApplyAt(v1, v2 != 0);  // tl head <s> [0 = scrub: the camera stays]
+		else if (sub == "in") TlSetRange(false, v1 == 0);  // tl in [0 = clear]
+		else if (sub == "out") TlSetRange(true, v1 == 0);
+		else if (sub == "export") TlExport();
+		else if (sub == "save") TlSaveFile();
+		else if (sub == "open") { TlRefreshFiles(true); if (v1 >= 0 && v1 < static_cast<double>(_tlFiles.size())) TlLoadFile(_tlFiles[static_cast<std::size_t>(v1)]); }
+		else if (sub == "focusat") {  // tl focusat <t>: logs the Focus row's mode there
+			TlFocusNow fn;
+			const bool on = TlFocusAt(v1, fn);
+			log::Info("timeline: focus at {:.2f} s: {} mode {} + at {:.3f} {:.3f} target '{}' (kind {} track {})", v1, on ? "keyed" : "none", fn.mode, fn.u, fn.v, fn.target.name, fn.target.kind, fn.target.track);
+		}
+		else if (sub == "undo") { if (!_tlUndo.empty()) _tlRedo.push_back(_tl), _tl = _tlUndo.back(), _tlUndo.pop_back(), _tlKey = -1; }
+		else if (sub == "redo") { if (!_tlRedo.empty()) _tlUndo.push_back(_tl), _tl = _tlRedo.back(), _tlRedo.pop_back(), _tlKey = -1; }
+		else if (sub == "row") {  // tl row zoom|focus: add that row
+			std::istringstream t2(a);
+			std::string w, which;
+			t2 >> w >> which;
+			if (const int made = TlAddLane(which == "focus"); made >= 0) _tlTrack = made, _tlKey = -1;
+		}
+		else if (sub == "track") {  // tl track <camera 0..> | zoom [i] | focus [i]
+			std::istringstream t2(a);
+			std::string w, which;
+			int li = 0;
+			t2 >> w >> which >> li;
+			_tlTrack = which == "zoom" ? kTlZoom + li : which == "focus" ? kTlFocus + li : std::clamp(std::atoi(which.c_str()), 0, static_cast<int>(_tl.cams.size()) - 1);
+			if (_tlTrack < kTlZoom) _tlCam = _tlTrack;
+			_tlKey = -1;
+		} else if (sub == "sel") _tlKey = static_cast<int>(v1);
+		else if (sub == "take") _tlUseTake = v1 > 0.5;
+		else if (sub == "loop") _tlEnd = std::clamp(static_cast<int>(v1), 0, 2);
+		else if (sub == "delay") _tlDelay = std::clamp(v1, 0.0, 10.0);
+		else if (sub == "len") _tl.length = std::clamp(v1, 2.0, 3600.0);
+		else if (sub == "ease") {
+			if (auto* vk = TlValueTrack(_tlTrack)) { if (_tlKey >= 0 && _tlKey < static_cast<int>(vk->size())) (*vk)[static_cast<std::size_t>(_tlKey)].ease = std::clamp(static_cast<int>(v1), 0, 5); }
+			else if (_tlTrack >= 0 && _tlTrack < static_cast<int>(_tl.cams.size())) {
+				auto& keys = _tl.cams[static_cast<std::size_t>(_tlTrack)].keys;
+				if (_tlKey >= 0 && _tlKey < static_cast<int>(keys.size())) keys[static_cast<std::size_t>(_tlKey)].ease = std::clamp(static_cast<int>(v1), 0, 5);
+			}
+		} else if (sub == "eval") {  // tl eval <t>: logs the camera / zoom / focus there (no change)
+			PmCameraPose p{};
+			double f = 0, fo = 0;
+			const bool ok = TlEval(v1, p, f, fo);
+			log::Info("timeline eval {:.2f} s: camera {} {} at {:.2f} {:.2f} {:.2f} yaw {:.1f} pitch {:.1f}, zoom {:.1f}, focus {:.2f}", v1, TlLiveCam(v1) + 1, ok,
+				p.position[0], p.position[1], p.position[2], p.yaw, p.pitch, f, fo);
+			return;
+		} else if (sub == "clear") {
+			TlStop(false);
+			_tl = TimelineData{}, _tlHead = 0, _tlCam = _tlTrack = 0, _tlKey = -1;
+		}
+		std::istringstream enc(EncodeTimeline(_tl));
+		for (std::string line; std::getline(enc, line);) log::Info("timeline: {}", line);
+		PmCameraPose cp{};
+		_adapter.GetCamera(cp);
+		std::array<float, 3> link{};
+		const bool haveLink = hookshot::PlayerPosition(link);
+		log::Info("timeline: head {:.2f} s, length {:.1f} s, range {:.2f}..{:.2f}, track {} key {}, playing {}, take {}, undo {} redo {}, camera {:.2f} {:.2f} {:.2f} yaw {:.1f}, focal {:.0f}, focus {:.2f} (lock {:.2f}), live Link {}",
+			_tlHead, TlLength(), TlRangeStart(), TlRangeEnd(), _tlTrack, _tlKey, _tlPlaying, _tlUseTake, _tlUndo.size(), _tlRedo.size(), cp.position[0], cp.position[1], cp.position[2], cp.yaw, _cs.focalMm,
+			TlCurrentFocusM(), _afLockM, haveLink ? std::format("{:.2f} {:.2f} {:.2f}", link[0], link[1], link[2]) : std::string("?"));
+	}
+
+	// Save State lines: tl_len <s>, tl_cam (starts a camera), tl_key t px py pz pitch yaw roll upm hfov focal focus ease,
+	// tl_zoom t mm ease, tl_focus t m ease
+	std::string Photomode::EncodeTimeline(const TimelineData& tl)
+	{
+		std::string s = std::format("tl_len {:.3f}\n", tl.length);
+		s += std::format("tl_range {:.4f} {:.4f}\n", tl.inT, tl.outT);
+		for (const auto& c : tl.cams) {
+			s += c.on ? "tl_cam\n" : "tl_cam 0\n";
+			for (const auto& k : c.keys)
+				s += std::format("tl_key {:.4f} {:.4f} {:.4f} {:.4f} {:.4f} {:.4f} {:.4f} {:.6f} {:.4f} {:.3f} {:.3f} {}\n", k.t, k.pose.position[0],
+					k.pose.position[1], k.pose.position[2], k.pose.pitch, k.pose.yaw, k.pose.roll, k.pose.unitsPerMeter, k.pose.hfovDeg, k.focalMm, k.focusM, k.ease);
+		}
+		// a Zoom / Focus row starts with tl_zoomtrack / tl_focustrack <on>; its keys follow
+		for (const auto& l : tl.zooms) {
+			s += std::format("tl_zoomtrack {}\n", l.on ? 1 : 0);
+			for (const auto& k : l.keys) s += std::format("tl_zoom {:.4f} {:.3f} {}\n", k.t, k.v, k.ease);
+		}
+		for (const auto& l : tl.focuses) {
+			s += std::format("tl_focustrack {}\n", l.on ? 1 : 0);
+			for (const auto& k : l.keys)
+				s += std::format("tl_focus {:.4f} {:.3f} {} {} {:.4f} {:.4f} {} {:.4f} {:.4f} {:.4f} {} {} {:.4f} {:.4f} {:.4f} {}\n", k.t, k.v, k.ease, k.mode, k.u, k.v2,
+					k.target.kind, k.target.spot[0], k.target.spot[1], k.target.spot[2], k.target.id, k.target.track, k.target.offset[0], k.target.offset[1],
+					k.target.offset[2], k.target.name);
+		}
+		return s;
+	}
+
+	std::optional<Photomode::TimelineData> Photomode::DecodeTimeline(const std::vector<std::string>& lines)
+	{
+		TimelineData tl;
+		tl.cams.clear();
+		bool any = false;
+		for (const auto& line : lines) {
+			std::istringstream in(line);
+			std::string key;
+			in >> key;
+			if (key == "tl_len") {
+				in >> tl.length;
+				any = true;
+			} else if (key == "tl_cam") {
+				if (true) {
+					tl.cams.emplace_back();
+					int on = 1;
+					if (in >> on) tl.cams.back().on = on != 0;
+				}
+				any = true;
+			} else if (key == "tl_rows") {  // (saves of 2026-12-06: one Zoom and one Focus row, shown / eye)
+				int a = 0, b = 0, c = 1, d = 1;
+				in >> a >> b >> c >> d;
+				if (a && tl.zooms.empty()) tl.zooms.push_back({ {}, c != 0 });
+				if (b && tl.focuses.empty()) tl.focuses.push_back({ {}, d != 0 });
+				any = true;
+			} else if (key == "tl_zoomtrack" || key == "tl_focustrack") {
+				auto& lanes = key == "tl_zoomtrack" ? tl.zooms : tl.focuses;
+				int on = 1;
+				in >> on;
+				lanes.push_back({ {}, on != 0 });
+				any = true;
+			} else if (key == "tl_range") {
+				in >> tl.inT >> tl.outT;
+				any = true;
+			} else if (key == "tl_key" && !tl.cams.empty()) {
+				TlKey k;
+				in >> k.t >> k.pose.position[0] >> k.pose.position[1] >> k.pose.position[2] >> k.pose.pitch >> k.pose.yaw >> k.pose.roll
+					>> k.pose.unitsPerMeter >> k.pose.hfovDeg >> k.focalMm >> k.focusM >> k.ease;
+				if (in) k.ease = std::clamp(k.ease, 0, 5), tl.cams.back().keys.push_back(k);
+			} else if (key == "tl_zoom" || key == "tl_focus") {
+				TlValueKey k;
+				in >> k.t >> k.v >> k.ease;
+				const bool ok = static_cast<bool>(in);
+				if (key == "tl_focus") {  // (the focus mode fields; older lines end after the ease: a fixed distance)
+					int mode = -1;
+					if (in >> mode) {
+						k.mode = std::clamp(mode, -1, 3);
+						auto& tg = k.target;
+						in >> k.u >> k.v2 >> tg.kind >> tg.spot[0] >> tg.spot[1] >> tg.spot[2] >> tg.id >> tg.track >> tg.offset[0] >> tg.offset[1] >> tg.offset[2];
+						std::getline(in, tg.name);
+						if (!tg.name.empty() && tg.name.front() == ' ') tg.name.erase(0, 1);
+					}
+				}
+				auto& lanes = key == "tl_zoom" ? tl.zooms : tl.focuses;
+				if (lanes.empty()) lanes.emplace_back();  // (older saves: keys with no row line)
+				if (ok && (k.v > 0 || k.mode >= 0)) k.ease = std::clamp(k.ease, 0, 5), lanes.back().keys.push_back(k);
+				any = true;
+			}
+		}
+		if (!any) return std::nullopt;
+		if (tl.cams.empty()) tl.cams.emplace_back();
+		const auto byT = [](const auto& a, const auto& b) { return a.t < b.t; };
+		for (auto& c : tl.cams) std::stable_sort(c.keys.begin(), c.keys.end(), byT);
+		for (auto* lanes : { &tl.zooms, &tl.focuses })
+			for (auto& l : *lanes) std::stable_sort(l.keys.begin(), l.keys.end(), byT);
+		tl.length = std::clamp(tl.length, 2.0, 3600.0);
+		return tl;
 	}
 
 	void Photomode::UpdateCameraCollision()
@@ -2754,6 +4223,7 @@ namespace pm
 
 	void Photomode::SetFocusPoint(float u, float v)
 	{
+		_focusRetarget = _focusTrackMode == 3;  // (Target: pick what is at the new point once it is measured)
 		_cs.focusU = std::clamp(u, 0.0F, 1.0F);
 		_cs.focusV = std::clamp(v, 0.0F, 1.0F);
 		if (_afMode) {
@@ -2786,22 +4256,16 @@ namespace pm
 		_afLockU = _cs.focusU;
 		_afLockV = _cs.focusV;
 		_afNextMeasure = _now + 0.5;
-		// When Focus Track is locked to a 3D world spot, clicking a new focus point (F) re-locks onto that 3D spot!
-		if (_focusTrackMode == 1 && units > 0.0F) {
-			const cam::Pose pose{ { p.position[0], p.position[1], p.position[2] }, p.pitch, p.yaw, p.roll };
-			const auto fwd = cam::Forward(pose), right = cam::Right(pose), up = cam::Up(pose);
-			const double tx = std::tan(p.hfovDeg * 3.14159265358979 / 360.0);
-			const double ty = tx * _view.h / std::max(1.0F, _view.w);
-			const double nx = (_cs.focusU * 2.0 - 1.0) * tx, ny = (1.0 - _cs.focusV * 2.0) * ty;
-			_focusTrackSpot[0] = p.position[0] + (fwd.x + right.x * nx + up.x * ny) * units;
-			_focusTrackSpot[1] = p.position[1] + (fwd.y + right.y * nx + up.y * ny) * units;
-			_focusTrackSpot[2] = p.position[2] + (fwd.z + right.z * nx + up.z * ny) * units;
-			_focusTrackSpotValid = true;
-			_focusTrackDistM = std::clamp(_afLockM, 0.15F, 250.0F);
+		// Target: a new focus point (F, a click) picks what is there now
+		if (_focusRetarget && _focusTrackMode == 3 && units > 0.0F) {
+			_focusRetarget = false;
+			(void)LockFocusToCurrentSpot(true);
 		}
 	}
 
-	bool Photomode::LockFocusToCurrentSpot(bool notify)
+	// what the + mark is on now: the spot (camera axes), then the nearest Studio character, the take's recorded thing (a replay
+	// plays) or live character within reach of it; else the spot itself (a tree, a wall)
+	bool Photomode::PickFocusTarget(FocusTarget& out, double& distM, bool notify)
 	{
 		PmCameraPose cp{};
 		if (!GetViewCamera(cp)) {
@@ -2830,21 +4294,121 @@ namespace pm
 		const double tx = std::tan(cp.hfovDeg * 3.14159265358979 / 360.0);
 		const double ty = tx * _view.h / std::max(1.0F, _view.w);
 		const double nx = (_cs.focusU * 2.0 - 1.0) * tx, ny = (1.0 - _cs.focusV * 2.0) * ty;
-		_focusTrackSpot[0] = cp.position[0] + (fwd.x + right.x * nx + up.x * ny) * z * upm;
-		_focusTrackSpot[1] = cp.position[1] + (fwd.y + right.y * nx + up.y * ny) * z * upm;
-		_focusTrackSpot[2] = cp.position[2] + (fwd.z + right.z * nx + up.z * ny) * z * upm;
-		_focusTrackSpotValid = true;
-		_focusTrackMode = 1;
-		_focusTrackActorId = 0;
+		const std::array<double, 3> S{ cp.position[0] + (fwd.x + right.x * nx + up.x * ny) * z * upm, cp.position[1] + (fwd.y + right.y * nx + up.y * ny) * z * upm,
+			cp.position[2] + (fwd.z + right.z * nx + up.z * ny) * z * upm };
+		distM = z;
+		out = {};
+		out.kind = 0, out.spot = S, out.name = "the spot";
+		// reach (ESTIMATES): 1 m sideways of a thing's root, from 0.5 m under it to 2.5 m over it (its body); 0.5 m of a Studio joint
+		const double reachH = 1.0 * upm, below = 0.5 * upm, above = 2.5 * upm;
+		double best = 1e30;
+		for (const auto& a : _sceneActors) {
+			std::array<float, 3> pos = a.position;
+			if (!hookshot::SceneActorPosition(a.id, pos)) continue;
+			double d = 1e30;
+			hookshot::SceneJointPoints pts;
+			if (hookshot::SceneActorJoints(a.id, pts))
+				for (const auto& j : pts)
+					if (j.valid) d = std::min(d, std::hypot(j.position[0] - S[0], j.position[1] - S[1], j.position[2] - S[2]) * 2.0);
+			const double dz = S[2] - pos[2];
+			if (dz >= -below && dz <= above) d = std::min(d, std::hypot(S[0] - pos[0], S[1] - pos[1]));
+			if (d <= reachH && d < best) {
+				best = d;
+				out.kind = 1, out.id = a.id, out.name = hookshot::SceneActorLabel(a);
+				out.offset = { S[0] - pos[0], S[1] - pos[1], S[2] - pos[2] };
+			}
+		}
+		const bool replay = hookshot::WorldReplayStatus().state == 2;
+		if (out.kind == 0 && replay) {
+			std::string name;
+			const std::array<float, 3> g{ static_cast<float>(S[0]), static_cast<float>(S[2]), static_cast<float>(S[1]) };
+			const int tr = hookshot::WorldReplayNearestTrack(g, static_cast<float>(reachH), static_cast<float>(below), static_cast<float>(above), name);
+			std::array<float, 3> at{};
+			if (tr >= 0 && hookshot::WorldReplayTrackIndexPlace(tr, at)) {
+				out.kind = 2, out.track = tr, out.name = name;
+				out.offset = { S[0] - at[0], S[1] - at[2], S[2] - at[1] };
+			}
+		}
+		if (out.kind == 0 && !replay) {  // (while a take plays the live characters are hidden)
+			std::vector<hookshot::WorldCharacter> wc;
+			if (hookshot::WorldCharacters(wc))
+				for (const auto& c : wc) {
+					const double dz = S[2] - c.position[2];
+					const double d = std::hypot(S[0] - c.position[0], S[1] - c.position[1]);
+					if (dz >= -below && dz <= above && d <= reachH && d < best) {
+						best = d;
+						out.kind = 3, out.id = c.actor, out.name = c.name;
+						out.offset = { S[0] - c.position[0], S[1] - c.position[1], S[2] - c.position[2] };
+					}
+				}
+		}
+		if (out.kind >= 2) {  // (a readable name: the model's pack without its kind)
+			std::string n = out.name;
+			if (const auto dot = n.find('.'); dot != std::string::npos) n = n.substr(0, dot);
+			for (const std::string_view pre : { "Enemy_", "Npc_", "Obj_", "Animal_", "Weapon_", "Item_", "Player_" })
+				if (n.starts_with(pre)) {
+					n = pre == "Player_" ? std::string("Link") : n.substr(pre.size());
+					break;
+				}
+			for (auto& ch : n) if (ch == '_') ch = ' ';
+			out.name = n;
+		}
+		return true;
+	}
+
+	bool Photomode::LockFocusToCurrentSpot(bool notify)
+	{
+		FocusTarget t;
+		double z = 0;
+		if (!PickFocusTarget(t, z, notify)) return false;
+		_focusTarget = t, _focusTargetValid = true;
+		_focusTrackMode = 3;
 		_focusTrackDistM = static_cast<float>(z);
-		if (notify) Notify(std::format("Focus locked to 3D spot ({:.2f} m)", z));
-		log::Info("focustrack: locked spot at ({:.2f}, {:.2f}, {:.2f}) dist {:.2f} m", _focusTrackSpot[0], _focusTrackSpot[1], _focusTrackSpot[2], z);
+		if (notify) Notify(std::format("Focus follows {} ({:.2f} m)", t.name, z));
+		log::Info("focustrack: target {} (kind {}, track {}, id {:x}) at {:.2f} m", t.name, t.kind, t.track, t.id, z);
+		return true;
+	}
+
+	bool Photomode::FocusTargetPlace(const FocusTarget& t, std::array<double, 3>& out, double) const
+	{
+		std::array<double, 3> base{};
+		switch (t.kind) {
+		case 0: out = t.spot; return true;
+		case 1: {
+			const auto it = std::ranges::find(_sceneActors, t.id, &hookshot::SceneActor::id);
+			if (it == _sceneActors.end()) return false;
+			std::array<float, 3> pos = it->position;
+			(void)hookshot::SceneActorPosition(it->id, pos);
+			base = { pos[0], pos[1], pos[2] };
+			break;
+		}
+		case 2: {
+			std::array<float, 3> g{};
+			if (hookshot::WorldReplayStatus().state != 2 || !hookshot::WorldReplayTrackIndexPlace(t.track, g)) return false;
+			base = { g[0], g[2], g[1] };
+			break;
+		}
+		case 3: {
+			std::array<float, 3> p{};
+			if (!hookshot::WorldActorPlace(t.id, p)) return false;
+			base = { p[0], p[1], p[2] };
+			break;
+		}
+		default: return false;
+		}
+		out = { base[0] + t.offset[0], base[1] + t.offset[1], base[2] + t.offset[2] };
 		return true;
 	}
 
 	void Photomode::UpdateFocusTrack()
 	{
-		if (!_cameraOn || _focusTrackMode <= 0) {
+		const bool ov = _tlFocusOv.active;
+		const int mode = ov ? _tlFocusOv.mode : _focusTrackMode;
+		if (ov && mode == 0) {  // a Point key: the + mark goes where the keys put it (the autofocus follows it)
+			_cs.focusU = std::clamp(_tlFocusOv.u, 0.0F, 1.0F);
+			_cs.focusV = std::clamp(_tlFocusOv.v, 0.0F, 1.0F);
+		}
+		if (!_cameraOn || mode <= 0) {
 			_focusTrackDistM = 0.0F;
 			return;
 		}
@@ -2856,38 +4420,25 @@ namespace pm
 		const double upm = cp.unitsPerMeter > 0 ? cp.unitsPerMeter : 1.0;
 		std::array<double, 3> target{};
 		bool haveTarget = false;
-		if (_focusTrackMode == 1) {
-			if (_focusTrackSpotValid) target = _focusTrackSpot, haveTarget = true;
-		} else if (_focusTrackMode == 2) {  // Track Link
-			std::array<float, 3> pos{};
-			if (!hookshot::PlayerPosition(pos)) (void)hookshot::LivePlayerAsset();
-			if (hookshot::PlayerPosition(pos)) {
+		if (mode == 2) {  // Link
+			std::array<float, 3> pos{}, g{};
+			if (hookshot::WorldReplayStatus().state == 2 && hookshot::WorldReplayTrackPlace("Player_", g)) {
+				// a take plays: Link as the take draws him (the live actor stays where the take was started)
+				target = { g[0], g[2], g[1] + 1.1 * upm };  // (1.1 m: ESTIMATE, between child and adult head height)
+				haveTarget = true;
+			} else if (!hookshot::PlayerPosition(pos)) (void)hookshot::LivePlayerAsset();
+			if (!haveTarget && hookshot::PlayerPosition(pos)) {
 				const int pa = hookshot::LivePlayerAsset();
 				const auto& assets = hookshot::SceneAssets();
 				const bool child = pa >= 0 && static_cast<std::size_t>(pa) < assets.size() && assets[static_cast<std::size_t>(pa)].pack == "Player_Child";
 				target = { pos[0], pos[1], pos[2] + (child ? 0.90 : 1.35) * upm };
 				haveTarget = true;
 			}
-		} else if (_focusTrackMode == 3) {  // Track Studio character (Head joint if available, else actor position + chest height)
-			const auto it = std::ranges::find(_sceneActors, _focusTrackActorId, &hookshot::SceneActor::id);
-			if (it == _sceneActors.end()) {
-				_focusTrackMode = 0;
-				_focusTrackActorId = 0;
-				_focusTrackDistM = 0.0F;
-				return;
-			}
-			hookshot::SceneJointPoints pts;
-			if (hookshot::SceneActorJoints(it->id, pts) && pts.size() > 4 && pts[4].valid) {
-				target = { pts[4].position[0], pts[4].position[1], pts[4].position[2] };
-				haveTarget = true;
-			} else {
-				std::array<float, 3> pos = it->position;
-				(void)hookshot::SceneActorPosition(it->id, pos);
-				target = { pos[0], pos[1], pos[2] + 1.20 * upm };
-				haveTarget = true;
-			}
+		} else if (mode == 3) {
+			if (ov) haveTarget = _tlFocusOv.hasTarget && FocusTargetPlace(_tlFocusOv.target, target, upm);
+			else haveTarget = _focusTargetValid && FocusTargetPlace(_focusTarget, target, upm);
 		}
-		if (!haveTarget) {
+		if (!haveTarget) {  // (lost: the + mark's autofocus takes over)
 			_focusTrackDistM = 0.0F;
 			return;
 		}
@@ -2897,57 +4448,44 @@ namespace pm
 		_focusTrackDistM = static_cast<float>(std::clamp(planeM, 0.15, 250.0));
 	}
 
+	std::string Photomode::FocusModeLabel(int mode, const FocusTarget* t) const
+	{
+		if (mode == 2) return "Link";
+		if (mode == 3) return t ? "Target: " + t->name : std::string("Target");
+		return "Point (+)";
+	}
+
 	std::vector<std::string> Photomode::FocusTrackOptions() const
 	{
-		std::vector<std::string> out{ "Off", "Locked Spot", "Link" };
-		for (const auto& a : _sceneActors) out.push_back(hookshot::SceneActorLabel(a));
-		return out;
+		return { "Point (+)", "Link", _focusTrackMode == 3 && _focusTargetValid ? "Target: " + _focusTarget.name : std::string("Target (what the + is on)") };
 	}
 
-	int Photomode::FocusTrackIndex() const
-	{
-		if (_focusTrackMode <= 2) return std::clamp(_focusTrackMode, 0, 2);
-		for (std::size_t i = 0; i < _sceneActors.size(); ++i)
-			if (_sceneActors[i].id == _focusTrackActorId) return 3 + static_cast<int>(i);
-		return 0;
-	}
+	int Photomode::FocusTrackIndex() const { return _focusTrackMode == 2 ? 1 : _focusTrackMode == 3 ? 2 : 0; }
 
+	// 0 Point, 1 Link, 2 Target (picks what the + mark is on now)
 	void Photomode::SelectFocusTrack(int index)
 	{
 		if (index <= 0) {
 			_focusTrackMode = 0;
-			_focusTrackActorId = 0;
+			_focusTargetValid = false;
 			_focusTrackDistM = 0.0F;
-			Notify("Focus tracking off");
+			Notify("Focus follows the + mark");
 			return;
 		}
 		if (index == 1) {
-			if (!LockFocusToCurrentSpot(true)) _focusTrackMode = 0;
-			return;
-		}
-		if (index == 2) {
 			_focusTrackMode = 2;
-			_focusTrackActorId = 0;
 			(void)hookshot::LivePlayerAsset();  // ensures player position hook is installed even before Studio/Lights are opened
 			UpdateFocusTrack();
-			Notify(_focusTrackDistM > 0.0F ? std::format("Focus locked to Link ({:.2f} m)", _focusTrackDistM) : std::string("Focus locked to Link"));
+			Notify(_focusTrackDistM > 0.0F ? std::format("Focus follows Link ({:.2f} m)", _focusTrackDistM) : std::string("Focus follows Link"));
 			log::Info("focustrack: tracking Link (dist {:.2f} m)", _focusTrackDistM);
 			return;
 		}
-		const std::size_t ai = static_cast<std::size_t>(index - 3);
-		if (ai < _sceneActors.size()) {
-			_focusTrackMode = 3;
-			_focusTrackActorId = _sceneActors[ai].id;
-			UpdateFocusTrack();
-			const std::string label = hookshot::SceneActorLabel(_sceneActors[ai]);
-			Notify(_focusTrackDistM > 0.0F ? std::format("Focus locked to {} ({:.2f} m)", label, _focusTrackDistM) : std::format("Focus locked to {}", label));
-			log::Info("focustrack: tracking {} (dist {:.2f} m)", label, _focusTrackDistM);
-		}
+		if (!LockFocusToCurrentSpot(true)) Notify("Aim the + at something first", true);
 	}
 
 	float Photomode::AfDistance() const
 	{
-		if (_focusTrackMode > 0 && _focusTrackDistM > 0.0F) {
+		if (_focusTrackDistM > 0.0F) {
 			PmCameraPose p{};
 			const double upm = _adapter.GetCamera(p) && p.unitsPerMeter > 0 ? p.unitsPerMeter : 100.0;
 			return static_cast<float>(_focusTrackDistM * upm);
@@ -2975,7 +4513,10 @@ namespace pm
 		// photomode moves the camera itself, or focus is tracked. A playing path stops this only when its Focus Points drive
 		// the focus: otherwise the distance measured before Play stayed for the whole glide. Now the lock lets go as the
 		// camera moves (the shader focuses each frame, as when flying) and is measured again once the camera is still.
-		if (_ldof.active || _job.dof || TiledActive() || _seq.Active() || (_camPathPlaying && _camPathFocusM > 0.0F) || _focusTrackMode > 0) return;
+		if (_ldof.active || _job.dof || TiledActive() || _seq.Active() || (_camPathPlaying && _camPathFocusM > 0.0F) || _focusTrackDistM > 0.0F) return;
+		// playing (the timeline or a take) with the focus on the + mark: focus every frame, things move under it (the user
+		// 2026-12-07: the thrown bomb stayed blurry, the distance held from before)
+		if (_tlPlaying || (hookshot::WorldReplayStatus().state == 2 && !hookshot::WorldReplayStatus().paused)) { _afLockM = 0; return; }
 		PmCameraPose p{};
 		if (!_adapter.GetCamera(p)) return;
 		auto moved = [](const PmCameraPose& a, const PmCameraPose& b) {
@@ -3012,7 +4553,8 @@ namespace pm
 		else _afNextMeasure = _now + 0.25;
 	}
 
-	void Photomode::UpdateInputBlock() { _adapter.SetGameInputBlocked(_panelOpen || _helpOpen || _focusPicking || _poseMode); }
+	void Photomode::UpdateInputBlock() { _adapter.SetGameInputBlocked(_panelOpen || _helpOpen || _focusPicking || _poseMode || FileDialogOpen()); }
+	bool Photomode::FileDialogOpen() const { return _recipeDialogOpen.load() || _pickingFolder.load() || GetTickCount64() < _dialogClosedMs + 400; }
 
 	void Photomode::ApplyTimeScale(bool announce)
 	{
@@ -3070,10 +4612,17 @@ namespace pm
 		_poseHistOk[_poseHistAt] = GetViewCamera(_poseHist[_poseHistAt]);
 	}
 
-	bool Photomode::GetShownCamera(PmCameraPose& cp) const
+	bool Photomode::GetShownCamera(PmCameraPose& cp, bool a_overlay) const
 	{
 		const std::size_t n = _poseHist.size();
-		const float lag = std::clamp(_shownLag, 0.0F, static_cast<float>(n - 2));
+		// presents between the camera we set and the picture on screen: 2.5 with the game's frame generation off (3.2, verified by the
+		// user). With it on: 0.5, measured on Longshot 4.0 fullscreen 4K (lab lagfs 2026-12-06, the user's settings; a light's icon
+		// tracked against a fixed spot of scenery while the camera turned: 1.0 / 2.2 / 3.7 / 4.7 / 6.4 video frames behind at 2.5 / 5 /
+		// 8 / 10.5 / 14, i.e. zero at about 0.5). (The earlier 10.5 came from a measurement that added up frame-to-frame shifts and
+		// drifted.) `fxlag <n>` sets a fixed value, `fxlag -1` auto.
+		float want = _shownLag >= 0.0F ? _shownLag : hookshot::FrameGenRunning() ? 0.5F : 2.5F;
+		if (a_overlay && _iconLagSel > 0) want = static_cast<float>(_iconLagSel - 1) * 0.5F;
+		const float lag = std::clamp(want, 0.0F, static_cast<float>(n - 2));
 		const auto  k0 = static_cast<std::size_t>(lag);
 		const float t = lag - static_cast<float>(k0);
 		const std::size_t i0 = (_poseHistAt + n - k0) % n, i1 = (_poseHistAt + n - k0 - 1) % n;
@@ -3741,6 +5290,7 @@ namespace pm
 				dlg->Release();
 			}
 			CoUninitialize();
+			_dialogClosedMs = GetTickCount64();
 			_pickingFolder = false;
 		}).detach();
 	}
@@ -3815,6 +5365,7 @@ namespace pm
 				}
 			}
 			if (SUCCEEDED(com)) CoUninitialize();
+			_dialogClosedMs = GetTickCount64();  // (the click that closed it is not a click in the game)
 			_recipeDialogOpen = false;
 		}).detach();
 	}
@@ -3979,7 +5530,7 @@ namespace pm
 				Notify("First exposure saved. Reframe and take the second photo.");
 				return;
 			}
-			if (!_acc.BlendEqual(_doubleFirst)) {
+			if (!_acc.Blend(_doubleFirst, _doubleBlend, (_doubleBalance + 1) * 0.1F)) {
 				Notify("Use the first exposure's aspect and render size, or cancel Double Exposure", true);
 				return;
 			}
@@ -4689,6 +6240,8 @@ namespace pm
 			as >> x >> y >> z;
 			const bool on = a.rfind("on", 0) == 0;
 			log::Info("cmd: {}", line);
+			if (c == "tl") { TimelineCommand(a); continue; }
+			if (c == "iconlag") { _iconLagSel = x < 0 ? 0 : static_cast<int>(std::lround(x * 2.0)) + 1; continue; }  // test: presents the drawn icons wait for the picture (-1 = auto)  // (its own function: the else-if chain below is at the compiler's nesting limit)
 			if (c == "camera") SetCameraOn(on);
 			else if (c == "recipe_import") LoadRecipeFile(std::filesystem::path(std::u8string(a.begin(), a.end())));
 			else if (c == "recipe_export") {
@@ -4715,8 +6268,8 @@ namespace pm
 			else if (c == "cleanjitter") { _jitterRadius = std::clamp(x, 0.05, 1.0); _jitterTent = y > 0.5; }  // cleanjitter <radius px> <tent 0|1> (tuning)
 			else if (c == "camcontrol") SetCamControl(a.starts_with("o") || a.starts_with("O") ? 1 : 0);  // camcontrol ours|games
 			else if (c == "photosize")_photoSize = std::clamp(static_cast<int>(x), 0, 3);  // photosize <0 screen, 1 2x, 2 3x, 3 4x>
-			else if (c == "photodir") {  // photodir <folder> (empty: dist\captures)
-				_cfg.s.outputDir = a;
+			else if (c == "photodir") {  // photodir <folder> (test: this game session only, never saved; empty = the saved folder again)
+				_cfg.s.outputDirTest = a;  // (it used to overwrite the saved photo folder: the user's videos went to the test folder, 2026-12-07)
 				log::Info("cmd: photos go to {}", Narrow(_cfg.OutputDir().wstring()));
 			}
 			// universal fallbacks: utime on|off, uhud on|off, hudmode <0..2>, hudtrace, timescale <x>, slowmo on|off, freezescale <x>
@@ -4924,6 +6477,10 @@ namespace pm
 				ws >> sub;
 				if (sub == "add") { int t = 0; ws >> t; AddWorldLight(t); }
 				else if (sub == "del") DeleteWorldLight(_wlSel);
+				else if (sub == "undo" || sub == "redo") {  // test: Ctrl+Z / Ctrl+Y on the Lights page
+					const bool did = sub == "undo" ? UndoLights() : RedoLights();
+					log::Info("wlight {}: {} ({} lights, {} undo, {} redo)", sub, did ? "done" : "nothing", _wl.size(), _wlUndo.size(), _wlRedo.size());
+				}
 				else if (sub == "sel") { int i = 0; ws >> i; _wlSel = std::clamp(i, -1, static_cast<int>(_wl.size()) - 1); }
 				else if (sub == "nudge") { int ax = 0; double m = 0; ws >> ax >> m; NudgeWorldLight(ax, m); }
 				else if (sub == "clear") { _wl.clear(); _wlSel = -1; }
@@ -5186,7 +6743,17 @@ namespace pm
 						ss >> dx >> dy;
 						sel->position[0] += dx, sel->position[1] += dy;
 					}
-					else if (sub == "ground") RequestGround(sel->id);
+					else if (sub == "tolink") {  // test: actor tolink <dx> <dy>: put it that far from Link (metres)
+							std::istringstream ss(text);
+							float dx = 1.5F, dy = 0;
+							ss >> dx >> dy;
+							std::array<float, 3> link{};
+							if (hookshot::PlayerPosition(link)) {
+								sel->position = { link[0] + dx, link[1] + dy, link[2] };
+								log::Info("actor tolink: Link at {:.2f} {:.2f} {:.2f}, actor to {:.2f} {:.2f}", link[0], link[1], link[2], sel->position[0], sel->position[1]);
+							}
+						}
+						else if (sub == "ground") RequestGround(sel->id);
 					else if (sub == "joint") {
 						std::istringstream js(text);
 						int                j = 0;
@@ -5273,6 +6840,7 @@ namespace pm
 					if (want == "relight") want = "lights";
 					else if (want == "keys") want = "hotkeys";
 					else if (want == "scene") want = "studio";
+					else if (want == "motion") want = "replay";
 					else if (want == "photo") want = "shot";
 					else if (want == "look" || want == "film") want = "recipes";
 					else if (want == "troubleshooting" || want == "advanced") want = "advanced settings";
@@ -5519,7 +7087,7 @@ namespace pm
 				log::Info("hide world {}", k);
 			} else if (c == "movetaps") { _movingTaps = static_cast<int>(x); log::Info("blur taps while the camera moves: {}", _movingTaps);
 			} else if (c == "fxlag") {  // test: presents the weather's camera waits for the picture (see GetShownCamera)
-				_shownLag = std::clamp(static_cast<float>(x), 0.0F, 14.0F);
+				_shownLag = x < 0 ? -1.0F : std::clamp(static_cast<float>(x), 0.0F, 14.0F);
 				log::Info("weather camera lag {} presents", _shownLag);
 			} else if (c == "spin") {
 				_spinDeg = static_cast<float>(x);
@@ -5536,6 +7104,72 @@ namespace pm
 		} else if (c == "fgkeep") {  // test: keep the game's frame generation on while the camera is up
 				_keepFrameGen = x != 0;
 				hookshot::SetFrameGen(!_cameraOn || _keepFrameGen);
+			} else if (c == "replay") {  // test: replay rec (toggle) | play [index] | stop | list
+				std::istringstream in(a);
+				std::string w;
+				in >> w;
+				if (w == "rec") ToggleGameplayRecording();
+				else if (w == "stop") StopReplay(true);
+				else if (w == "play") { int i = -1; RefreshReplayTakes(); if (in >> i) _replaySel = i; StartReplay(); }
+				else if (w == "look" || w == "follow") {  // test: replay look <model prefix> [metres]: the free camera that far south of where it is now, looking at it (follow: every frame; follow with no name stops)
+					if (w == "follow") { _replayFollow.clear(); _replayFollowDist = 4; _replayFollowSide = 0; in >> _replayFollow >> _replayFollowDist >> _replayFollowSide; }
+					std::string pre = w == "follow" ? std::string() : std::string("?");
+					double d = 4;
+					if (!pre.empty()) in >> pre >> d;
+					std::array<float, 3> g{};
+					PmCameraPose cp{};
+					if (pre.empty()) {}
+					else if (hookshot::WorldReplayTrackPlace(pre, g) && _adapter.GetCamera(cp)) {
+						const double h = 0.5 * d;
+						cp.position[0] = g[0], cp.position[1] = static_cast<float>(g[2] - d), cp.position[2] = static_cast<float>(g[1] + 0.6 + h);
+						cp.yaw = 90.0F, cp.pitch = static_cast<float>(-std::atan2(h, d) * 57.29578), cp.roll = 0;
+						_adapter.SetCamera(cp);
+						log::Info("replay look: {} at {:.2f} {:.2f} {:.2f}", pre, g[0], g[1], g[2]);
+					} else log::Info("replay look: no {} now", pre);
+				}
+				else if (w == "list") { RefreshReplayTakes(); for (std::size_t i = 0; i < _replayTakes.size(); ++i) log::Info("replay take {}: {}", i, _replayTakes[i].string()); }
+				else if (w == "pause") { int v = 1; in >> v; hookshot::WorldReplayPause(v != 0); }
+				else if (w == "seek") { double v = 0; in >> v; hookshot::WorldReplaySeek(v); }
+				else if (w == "speed") { int v = 2; in >> v; _replaySpeedSel = std::clamp(v, 0, static_cast<int>(kReplaySpeeds.size()) - 1); hookshot::WorldReplaySpeed(kReplaySpeeds[static_cast<std::size_t>(_replaySpeedSel)]); }
+				else if (w == "loop") { int v = 1; in >> v; _replayLoop = v != 0; hookshot::WorldReplayLoop(_replayLoop); }
+				else if (w == "name") {  // test: replay name <text> (as typed + Enter) | replay name (= Esc, keeps the date name)
+					std::string rest;
+					std::getline(in >> std::ws, rest);
+					_takeNamePending = false;
+					if (!_takeNaming.load()) BeginTakeName();
+					{
+						std::scoped_lock l(_durTypeLock);
+						_takeNameStr = rest;
+					}
+					EndTakeName(!rest.empty());
+				}
+				const auto st = hookshot::WorldReplayStatus();
+				log::Info("replay: state {}, {:.2f} of {:.2f} s, paused {}, speed {}, {} tracks, {} drawn, {} folded | {}", st.state, st.time, st.duration, st.paused, st.speed, st.tracks, st.bound, st.folded,
+					rec::TakeAudioInfo());
+			} else if (c == "rec") {  // test: rec start|stop|fps <n>|audio 0|1|motion 0|1|mute 0|1|status
+				std::istringstream ss(a);
+				std::string        sub;
+				double             val = 0;
+				ss >> sub >> val;
+				if (sub == "start") StartRecording(L"video");
+				if (sub == "stop") StopRecording();
+				if (sub == "fps") _recFps = std::clamp(static_cast<int>(val), 10, 120);
+				if (sub == "audio") _recAudio = val >= 0.5;
+				if (sub == "motion") _camPathRecord = val >= 0.5;
+				if (sub == "mute") log::Info("record: speakers {} for this game: {}", val >= 0.5 ? "muted" : "unmuted", rec::MuteOwnSession(val >= 0.5) ? "done" : "no sound session found");
+				if (sub == "system") _recSystemAudio = val >= 0.5;
+				if (sub == "audiotest")  // (on its own thread: it listens for 3 s each way)
+					std::thread([] {
+						log::Info("record: audiotest, this game only: {}", rec::LoopbackTest(false, 3000));
+						log::Info("record: audiotest, everything on the speakers: {}", rec::LoopbackTest(true, 3000));
+					}).detach();
+				if (sub == "status") log::Info("record: sound sessions: {}", rec::OwnSessionInfo());
+				if (_rec) {
+					const auto st = _rec->GetStats();
+					log::Info("record: status {}x{}, {} of {} frames, sound {} samples peak {:.5f}", st.w, st.h, st.frames, st.wanted, st.audioFrames, st.audioPeak);
+				} else {
+					log::Info("record: not recording (fps {}, sound {}, record camera moves {})", _recFps, _recAudio, _camPathRecord);
+				}
 			} else if (c == "campath") {  // test: campath seta|setb|add|zooma|zoomb|focusa|focusb|clear|timing|dur|seg|ease|mode|hideui|play|stop
 				std::istringstream ss(a);
 				std::string sub;
@@ -5569,6 +7203,15 @@ namespace pm
 				if (sub == "hideui") _camPathHideUi = val >= 0.5;
 				if (sub == "play") StartCameraPath();
 				if (sub == "stop") StopCameraPath(false);
+			} else if (c == "double") {  // double on|off [blend 0..3] [second 0..9] (test: Double Exposure)
+				std::istringstream ds(a);
+				std::string onOff;
+				int blend = -1, second = -1;
+				ds >> onOff >> blend >> second;
+				if ((onOff == "on") != _doubleExposure) ToggleDoubleExposure();
+				if (blend >= 0) _doubleBlend = std::clamp(blend, 0, 3);
+				if (second >= 0) _doubleBalance = std::clamp(second, 0, 9);
+				log::Info("double exposure {} blend {} second {}%", _doubleExposure, _doubleBlend, (_doubleBalance + 1) * 10);
 			} else if (c == "backdrop") {  // backdrop <colour> | backdrop place (test: the wall behind the subject)
 				if (a == "place") PlaceBackdropBehindSubject();
 				else _backdrop = static_cast<int>(x);
