@@ -1,4 +1,4 @@
-# Legend Of Zelda OOT Remake Photomode 2.0.0
+# Legend Of Zelda OOT Remake Photomode 1.2.0
 
 For **Longshot v4.0.0** (v3.2.0 still works).
 
